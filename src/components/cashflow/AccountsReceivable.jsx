@@ -198,6 +198,19 @@ export default function AccountsReceivable() {
     const tax = gst;
     const gstRate = subtotal > 0 ? (gst / subtotal) * 100 : 0;
     const cgst = 0; const sgst = 0; const igst = gst;
+    const itemRows = (items.length ? items : [{}]).map((item, index) => {
+      const quantity = Number(item.quantity || 0);
+      const unitPrice = Number(item.unitPrice || 0);
+      const lineGross = quantity * unitPrice;
+      const lineTotal = item.lineTotal !== '' && item.lineTotal !== undefined
+        ? Number(item.lineTotal || 0)
+        : index === 0
+          ? grossBeforeDiscount
+          : 0;
+      const lineDiscountAmount = Math.max(lineGross - lineTotal, 0);
+      const lineDiscountPercent = lineGross > 0 ? (lineDiscountAmount / lineGross) * 100 : Number(item.discount || 0);
+      return `<tr><td>${index + 1}</td><td>${escapeHtml(item.itemName || item.description)}</td><td>${escapeHtml(invoice?.hsn_sac_code || seller.default_hsn_sac)}</td><td>${escapeHtml(item.quantity)}</td><td class="right">${escapeHtml(item.unitPrice)}</td><td class="right">${lineDiscountPercent.toFixed(2)}%</td><td class="right">₹${lineDiscountAmount.toFixed(2)}</td><td class="right">₹${lineTotal.toFixed(3)}</td></tr>`;
+    }).join('');
 
     const html = `<!doctype html>
 <html>
@@ -213,10 +226,10 @@ export default function AccountsReceivable() {
     <div class="section parties"><div class="party"><b>Buyer (Bill to):</b><h2>${escapeHtml(customerDetails.customer_name || customer)}</h2><div>Address: ${escapeHtml(customerDetails.customer_address || invoice?.customer_address)}</div><div>GSTIN/UIN: ${escapeHtml(customerDetails.customer_gstin || invoice?.cashflow_entities?.gstin)}</div><div>PAN/IT No: ${escapeHtml(invoice?.customer_pan)}</div></div><div class="party"><b>Place of Supply</b><div>State: ${escapeHtml(invoice?.place_of_supply_state)}</div><div>State Code: ${escapeHtml(invoice?.place_of_supply_code)}</div><br><b>Terms of Payment</b><div>${escapeHtml(invoice?.payment_terms || 'As agreed')}</div></div></div>
     <div class="section"><table>
       <thead>
-        <tr><th>Sl. No.</th><th>Particulars</th><th>HSN/SAC</th><th>Quantity</th><th class="right">Rate</th><th class="right">Amount (₹)</th></tr>
+        <tr><th>Sl. No.</th><th>Particulars</th><th>HSN/SAC</th><th>Quantity</th><th class="right">Rate</th><th class="right">Discount (%)</th><th class="right">Discount (₹)</th><th class="right">Amount (₹)</th></tr>
       </thead>
       <tbody>
-        ${(items.length ? items : [{}]).map((item, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(item.itemName || item.description)}</td><td>${escapeHtml(invoice?.hsn_sac_code || seller.default_hsn_sac)}</td><td>${escapeHtml(item.quantity)}</td><td class="right">${escapeHtml(item.unitPrice)}</td><td class="right">${item.lineTotal !== '' && item.lineTotal !== undefined ? `₹${Number(item.lineTotal).toFixed(3)}` : (index === 0 ? `₹${grossBeforeDiscount.toFixed(3)}` : '')}</td></tr>`).join('')}
+        ${itemRows}
       </tbody>
     </table></div><div class="section"><div class="totals"><div class="summary-row"><span>Gross Amount</span><b>₹${grossBeforeDiscount.toFixed(2)}</b></div><div class="summary-row"><span>Discount (${discountPercent.toFixed(2)}%)</span><b>- ₹${discountAmount.toFixed(2)}</b></div><div class="summary-row"><span>Net Taxable Value</span><b>₹${subtotal.toFixed(2)}</b></div><div class="summary-row"><span>CGST</span><span>₹${cgst.toFixed(2)}</span></div><div class="summary-row"><span>SGST</span><span>₹${sgst.toFixed(2)}</span></div><div class="summary-row"><span>IGST (${gstRate.toFixed(2)}%)</span><span>₹${igst.toFixed(2)}</span></div><div class="summary-row"><span>Total Tax Amount</span><b>₹${tax.toFixed(2)}</b></div><div class="summary-row grand"><span>Total</span><span>₹${total.toFixed(2)}</span></div></div><table class="tax-table"><thead><tr><th>HSN/SAC</th><th>Taxable Value</th><th>CGST</th><th>SGST</th><th>IGST</th><th>Total Tax</th></tr></thead><tbody><tr><td>${escapeHtml(invoice?.hsn_sac_code || seller.default_hsn_sac)}</td><td>₹${subtotal.toFixed(2)}</td><td>₹${cgst.toFixed(2)}</td><td>₹${sgst.toFixed(2)}</td><td>₹${igst.toFixed(2)}</td><td>₹${tax.toFixed(2)}</td></tr></tbody></table></div><div class="section footer-grid"><div><b>Amount Chargeable (in words)</b><p>${escapeHtml(amountInWords(total))}</p><b>Tax Amount (in words)</b><p>${escapeHtml(amountInWords(tax))}</p><b>Company's Bank Details</b><p class="muted">Bank: ${escapeHtml(seller.bank_name)}<br>Account Number: ${escapeHtml(seller.bank_account_number)}<br>IFSC Code: ${escapeHtml(seller.bank_ifsc)}</p><p class="declaration"><b>Declaration:</b><br>We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.</p></div><div><b>For ${escapeHtml(sellerName)}</b><div class="sign">Authorised Signatory</div><p class="muted">This is a computer-generated invoice and does not require signature.</p></div></div></div></body>
 </html>`;
