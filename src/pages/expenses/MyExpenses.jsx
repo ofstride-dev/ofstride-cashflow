@@ -21,6 +21,9 @@ function MyExpenses() {
   const [error, setError] = useState("");
   const [openMenu, setOpenMenu] = useState(null);
   const menuRef = useRef(null);
+  const submittedCount = expenses.filter((expense) => String(expense.status || '').toLowerCase() === 'submitted').length;
+  const approvedCount = expenses.filter((expense) => ['approved', 'ready_for_payment'].includes(String(expense.status || '').toLowerCase())).length;
+  const paidCount = expenses.filter((expense) => String(expense.status || '').toLowerCase() === 'paid').length;
 
   useEffect(() => {
     if (!user?.id) {
@@ -70,9 +73,14 @@ function MyExpenses() {
     <div className="bg-surface">
       <section className="py-2 sm:py-3 lg:py-4">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex flex-wrap items-center justify-end gap-2 mb-8">
+          <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-secondary">Employee workspace</p>
+              <h1 className="mt-1 text-2xl font-bold text-primary">Your expenses</h1>
+              <p className="mt-1 text-sm text-muted">Submit claims and follow their approval and reimbursement progress.</p>
+            </div>
             <div className="flex items-center gap-2">
-              {profile?.role === "admin" && (
+              {['owner', 'admin', 'finance'].includes(String(profile?.role || '').toLowerCase()) && (
                 <Link
                   to="/cashflow/expense/admin"
                   className="btn-ui btn-ui-info"
@@ -96,6 +104,19 @@ function MyExpenses() {
                 Sign Out
               </button>
             </div>
+          </div>
+
+          <div className="mb-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {[
+              ['Awaiting review', submittedCount],
+              ['Approved', approvedCount],
+              ['Reimbursed', paidCount],
+            ].map(([label, value]) => (
+              <div key={label} className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm">
+                <p className="text-xs font-semibold uppercase tracking-[0.12em] text-muted">{label}</p>
+                <p className="mt-2 text-2xl font-semibold text-primary">{value}</p>
+              </div>
+            ))}
           </div>
 
           {loading && <p className="text-sm text-muted py-4 text-center">Loading your claims...</p>}

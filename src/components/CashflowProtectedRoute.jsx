@@ -4,7 +4,7 @@ import { useCashflowAuth } from "../context/CashflowAuthContext";
 import { canUseCashflow, hasCashflowRole } from "../auth/cashflowPermissions";
 import CashflowLoadingScreen from "./cashflow/CashflowLoadingScreen";
 
-function CashflowProtectedRoute({ children, adminOnly = false, allowedRoles = null, allowWithoutCompany = false }) {
+function CashflowProtectedRoute({ children, adminOnly = false, allowedRoles = null, allowWithoutCompany = false, financialOnly = false }) {
   const { session, profile, profileError, loading, refreshProfile } = useCashflowAuth();
   const attemptedRecoveryRef = useRef(false);
   const [retryingProfile, setRetryingProfile] = useState(false);
@@ -85,6 +85,10 @@ function CashflowProtectedRoute({ children, adminOnly = false, allowedRoles = nu
 
   if (adminOnly && !hasCashflowRole(profile, ["owner", "admin", "finance"])) {
     return <Navigate to="/cashflow/dashboard" replace />;
+  }
+
+  if (financialOnly && !hasCashflowRole(profile, ["owner", "admin", "finance"])) {
+    return <Navigate to="/cashflow/expense" replace />;
   }
 
   if (!hasCashflowRole(profile, allowedRoles)) {

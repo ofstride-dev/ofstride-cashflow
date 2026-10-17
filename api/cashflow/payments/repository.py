@@ -37,7 +37,7 @@ class PaymentsRepository:
         try:
             return (
                 self._client.table(table)
-                .select("id, amount, gst_amount, status")
+                .select("id, amount, gst_amount, status, created_by")
                 .eq("company_id", context.company_id)
                 .eq("id", resource_id)
                 .limit(1)

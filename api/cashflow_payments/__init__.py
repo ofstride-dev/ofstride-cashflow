@@ -1,5 +1,5 @@
 import azure.functions as func
-from shared.admin_auth import identity_can_approve, require_cashflow_tenant
+from shared.admin_auth import identity_can_access_record, require_cashflow_tenant
 from shared.api_contract import create_response
 from shared.tenant import audit
 from cashflow.payments import PaymentsRepository, MissingTableError
@@ -18,6 +18,9 @@ def _amount(value):
     except (TypeError, ValueError):
         return None
     return amount if amount > 0 else None
+
+
+PAYMENT_MODES = {"cash", "neft_rtgs_imps", "upi", "cheque", "card", "other"}
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
     action = req.route_params.get("action")
@@ -43,8 +46,6 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         return create_response(200, True, data={"transactions": result.data or []})
 
     if req.method == "POST" and (not action or action == "create"):
-        if not identity_can_approve(auth.get("identity") or {}):
-            return create_response(403, False, error="Only owners, admins, or finance users can create payments.")
         data = _body(req)
         if not isinstance(data, dict):
             return create_response(400, False, error="Request body must be valid JSON.")
@@ -55,6 +56,9 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         amount = _amount(data.get("amount"))
         if amount is None:
             return create_response(400, False, error="A positive payment amount is required.")
+        payment_mode = str(data.get("payment_mode") or "").strip().lower()
+        if payment_mode not in PAYMENT_MODES:
+            return create_response(400, False, error="payment_mode must be one of cash, neft_rtgs_imps, upi, cheque, card, or other.")
         resource_type = "invoice" if invoice_id else "bill"
         resource_id = invoice_id or bill_id
         try:
@@ -63,9 +67,11 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             return create_response(500, False, error="Cashflow payment tables are not configured.")
         if not parent.data:
             return create_response(404, False, error="Payment parent resource not found.")
+        if not identity_can_access_record(auth.get("identity") or {}, parent.data[0].get("created_by")):
+            return create_response(403, False, error="You can only pay or collect on documents you uploaded.")
         parent_status = str(parent.data[0].get("status") or "").lower()
-        if parent_status not in {"approved", "overdue"}:
-            return create_response(409, False, error="The bill or invoice must be approved before a payment can be recorded.")
+        if parent_status in {"cancelled", "paid"}:
+            return create_response(409, False, error="This document cannot accept another payment.")
         existing = client.table("cashflow_transactions").select("amount").eq("company_id", context.company_id).eq("invoice_id" if invoice_id else "bill_id", resource_id).execute()
         # AR stores net amount and GST separately; AP stores amount as the
         # already-gross bill value, so GST must not be added twice for bills.
@@ -83,7 +89,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             "bill_id": bill_id or None,
             "transaction_date": data.get("transaction_date"),
             "amount": amount,
-            "payment_mode": data.get("payment_mode") or "bank_transfer",
+            "payment_mode": payment_mode,
             "reference_no": data.get("reference_no") or "",
         }
         try:

@@ -18,7 +18,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from rapidfuzz.fuzz import ratio
 
-from shared.admin_auth import require_cashflow_tenant
+from shared.admin_auth import require_cashflow_finance
 from shared.db import get_supabase_client
 
 MAX_FILES = 50
@@ -393,7 +393,7 @@ def _export(req: func.HttpRequest, auth: dict[str, Any]) -> func.HttpResponse:
 
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
-    auth = require_cashflow_tenant(req)
+    auth = require_cashflow_finance(req)
     if not auth.get("ok"):
         return _json_response({"ok": False, "error": auth.get("error", "Authentication required")}, auth.get("status_code", 401))
     try:

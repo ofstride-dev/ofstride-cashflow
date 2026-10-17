@@ -3,10 +3,12 @@ import json
 import logging
 from datetime import datetime, timedelta
 from shared.db import get_supabase_client
-from shared.admin_auth import identity_can_approve, require_cashflow_tenant
+from shared.admin_auth import identity_can_access_record, require_cashflow_tenant
 from cashflow.ar import ARRepository, MissingTableError
 from shared.dedup import document_fingerprint, duplicate_key, normalize_invoice_number
 from shared.tenant import audit, TenantContext
+
+PAYMENT_MODES = {"cash", "neft_rtgs_imps", "upi", "cheque", "card", "other"}
 
 
 def _to_float(value, default: float = 0.0) -> float:
@@ -150,14 +152,14 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             return func.HttpResponse(_safe_json({"ok": True, "data": response.data}), mimetype="application/json")
 
         if req.method == "POST" and action in {"update", "delete", "void"}:
-            if not identity_can_approve(identity):
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Only owners, admins, or finance users can modify AR records."}), mimetype="application/json", status_code=403)
             data = req.get_json(); invoice_id = str(data.get("invoice_id") or "").strip(); reason = str(data.get("reason") or "").strip(); comment = str(data.get("comment") or "").strip()
             if not invoice_id or not reason or (reason == "Other" and not comment):
                 return func.HttpResponse(_safe_json({"ok": False, "error": "invoice_id and a mandatory reason are required."}), mimetype="application/json", status_code=400)
             current = supabase.table("cashflow_invoices").select("*").eq("company_id", company_id).eq("id", invoice_id).limit(1).execute().data or []
             if not current: return func.HttpResponse(_safe_json({"ok": False, "error": "Invoice not found."}), mimetype="application/json", status_code=404)
             record = current[0]
+            if not identity_can_access_record(identity, record.get("created_by")):
+                return func.HttpResponse(_safe_json({"ok": False, "error": "You can only modify invoices you uploaded."}), mimetype="application/json", status_code=403)
             if action == "delete":
                 audit.record(supabase, tenant_context, "delete", "cashflow_invoice", invoice_id, "success", {"reason": reason, "comment": comment, "record": record})
                 supabase.table("cashflow_transactions").delete().eq("company_id", company_id).eq("invoice_id", invoice_id).execute()
@@ -302,7 +304,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
 
             invoice_res = (
                 supabase.table('cashflow_invoices')
-                .select('id, amount, gst_amount, status')
+                .select('id, amount, gst_amount, status, created_by')
                 .eq('company_id', company_id)
                 .eq('id', invoice_id)
                 .limit(1)
@@ -314,8 +316,8 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
 
             invoice = invoice_rows[0]
             current_status = str(invoice.get("status") or "")
-            if current_status.lower() not in {"approved", "overdue"}:
-                return func.HttpResponse(_safe_json({"ok": False, "error": "The invoice must be approved before a collection can be recorded."}), mimetype="application/json", status_code=409)
+            if not identity_can_access_record(identity, invoice.get("created_by")):
+                return func.HttpResponse(_safe_json({"ok": False, "error": "You can only collect on invoices you uploaded."}), mimetype="application/json", status_code=403)
             if current_status == "paid":
                 return func.HttpResponse(_safe_json({"ok": False, "error": "Invoice is already paid"}), mimetype="application/json", status_code=400)
 
@@ -327,6 +329,9 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             invoice_total = round(_to_float(invoice.get("amount"), 0.0) + _to_float(invoice.get("gst_amount"), 0.0), 2)
             if requested_amount > max(invoice_total - already_collected, 0):
                 return func.HttpResponse(_safe_json({"ok": False, "error": "Payment amount cannot exceed the remaining balance due"}), mimetype="application/json", status_code=400)
+            payment_mode = str(data.get("payment_mode") or "").strip().lower()
+            if payment_mode not in PAYMENT_MODES:
+                return func.HttpResponse(_safe_json({"ok": False, "error": "payment_mode must be one of cash, neft_rtgs_imps, upi, cheque, card, or other"}), mimetype="application/json", status_code=400)
 
             new_transaction = {
                 "company_id": company_id,
@@ -334,7 +339,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 "transaction_date": data.get("transaction_date", datetime.now().strftime("%Y-%m-%d")),
                 "amount": requested_amount,
                 "transaction_type": "INFLOW",
-                "payment_mode": data.get("payment_mode", "bank_transfer"),
+                "payment_mode": payment_mode,
                 "reference_no": data.get("reference_no", ""),
                 "created_by": identity.get("user_id"),
             }
@@ -379,47 +384,6 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 ),
                 mimetype="application/json"
             )
-
-        # 4. POST /api/cashflow/ar/approve -> Transition invoice from pending to approved
-        elif req.method == "POST" and action == "approve":
-            if not identity_can_approve(identity):
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Only owners or admins can approve invoices."}), mimetype="application/json", status_code=403)
-            try:
-                data = req.get_json()
-            except ValueError:
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Request body must be valid JSON"}), mimetype="application/json", status_code=400)
-
-            invoice_id = str(data.get("invoice_id") or "").strip()
-            if not invoice_id:
-                return func.HttpResponse(_safe_json({"ok": False, "error": "invoice_id is required"}), mimetype="application/json", status_code=400)
-
-            current = supabase.table('cashflow_invoices').select('id,status').eq('company_id', company_id).eq('id', invoice_id).limit(1).execute()
-            current_rows = current.data or []
-            if not current_rows:
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Invoice not found"}), mimetype="application/json", status_code=404)
-
-            current_status = str(current_rows[0].get("status") or "")
-            if current_status == "approved":
-                invoice_data = supabase.table('cashflow_invoices').select('*, cashflow_entities!cashflow_invoices_customer_id_fkey(id, name, gstin)').eq('company_id', company_id).eq('id', invoice_id).single().execute()
-                return func.HttpResponse(_safe_json({"ok": True, "data": invoice_data.data}), mimetype="application/json")
-
-            if current_status != "pending":
-                return func.HttpResponse(_safe_json({"ok": False, "error": f"Only pending invoices can be approved. Current status: {current_status}"}), mimetype="application/json", status_code=400)
-
-            update_res = (
-                supabase.table('cashflow_invoices')
-                .update({"status": "approved"})
-                .eq('company_id', company_id)
-                .eq('id', invoice_id)
-                .execute()
-            )
-
-            updated_rows = update_res.data or []
-            if not updated_rows:
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Unable to approve invoice"}), mimetype="application/json", status_code=500)
-
-            invoice_data = supabase.table('cashflow_invoices').select('*, cashflow_entities!cashflow_invoices_customer_id_fkey(id, name, gstin)').eq('company_id', company_id).eq('id', invoice_id).single().execute()
-            return func.HttpResponse(_safe_json({"ok": True, "data": invoice_data.data}), mimetype="application/json")
 
         return func.HttpResponse(
             _safe_json({"ok": False, "error": f"Unsupported AR route action '{action}' for method {req.method}"}),

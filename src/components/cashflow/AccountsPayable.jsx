@@ -1,5 +1,5 @@
 // AccountsPayable.jsx
-// NOTE: Business logic (fetching, OCR, save, approve, export) is unchanged
+// NOTE: Business logic (fetching, OCR, save, export) is unchanged
 // from the original implementation. Only the presentation layer has been
 // restyled onto the shared design system.
 
@@ -28,9 +28,6 @@ const FIELD_ROWS = [
   ['Invoice #', 'bill_number', 'text'],
   ['Invoice Date', 'bill_date', 'date'],
   ['Payment Terms (Days)', 'payment_terms_days', 'number'],
-  ['Total Amount Before GST', 'amount_before_gst', 'number'],
-  ['GST Total', 'gst_amount', 'number'],
-  ['Gross Total (Net + GST)', 'total_amount', 'number'],
 ];
 
 const emptyLineItem = { itemName: '', description: '', unitPrice: 0, quantity: 1, discount: 0, lineTotal: 0 };
@@ -43,6 +40,8 @@ const calculateLineTotal = (item) => {
 
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 
+const paymentModeLabel = (mode) => ({ cash: 'Cash', neft_rtgs_imps: 'NEFT / RTGS / IMPS', upi: 'UPI', cheque: 'Cheque', card: 'Card', other: 'Other', bank_transfer: 'Bank transfer' }[String(mode || '').toLowerCase()] || mode || '—');
+
 function TableSkeleton() {
   return (
     <div className="p-6 space-y-3" aria-busy="true" aria-live="polite">
@@ -54,6 +53,29 @@ function TableSkeleton() {
   );
 }
 
+function AutoGrowTextarea({ value, onChange, placeholder }) {
+  const textareaRef = useRef(null);
+  const resize = () => {
+    if (!textareaRef.current) return;
+    textareaRef.current.style.height = 'auto';
+    textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
+  };
+
+  useEffect(resize, [value]);
+
+  return (
+    <textarea
+      ref={textareaRef}
+      rows="1"
+      value={value}
+      onChange={onChange}
+      onInput={resize}
+      placeholder={placeholder}
+      className="input-ui min-h-12 resize-none overflow-hidden py-3"
+    />
+  );
+}
+
 export default function AccountsPayable() {
   const location = useLocation();
   const { isAdmin, session, profile } = useCashflowAuth();
@@ -62,7 +84,6 @@ export default function AccountsPayable() {
   const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(true);
   const [ocrLoading, setOcrLoading] = useState(false);
-  const [approvingId, setApprovingId] = useState('');
   const [ocrStatus, setOcrStatus] = useState({ type: '', message: '' });
   const [ocrDebugDetail, setOcrDebugDetail] = useState('');
   const [payBill, setPayBill] = useState(null);
@@ -278,34 +299,12 @@ export default function AccountsPayable() {
     }));
   };
 
-  const handleApproveBill = async (billId) => {
-    if (!billId) return;
-    const requestIdentityKey = authIdentityKey;
-    setApprovingId(billId);
-    try {
-      const res = await cashflowFetch('/cashflow/ap/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ bill_id: billId }),
-      });
-      const parsed = await parseCashflowResponse(res);
-      if (activeIdentityKeyRef.current !== requestIdentityKey) return;
-      if (parsed.ok && parsed.data) {
-        await fetchInvoices(() => activeIdentityKeyRef.current === requestIdentityKey);
-      } else {
-        console.error('AP approve failed:', parsed.error);
-      }
-    } finally {
-      if (activeIdentityKeyRef.current === requestIdentityKey) setApprovingId('');
-    }
-  };
-
-  const handleRecordPayment = async (bill, amount) => {
+  const handleRecordPayment = async (bill, amount, paymentMode, referenceNo) => {
     const gross = Number(bill.amount || 0);
     const balance = Number(bill.balance_due ?? gross);
     if (balance <= 0) return false;
     try {
-      const res = await cashflowFetch('/cashflow/payments/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bill_id: bill.id, amount, payment_mode: 'bank_transfer' }) });
+      const res = await cashflowFetch('/cashflow/payments/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bill_id: bill.id, amount, payment_mode: paymentMode, reference_no: referenceNo }) });
       const parsed = await parseCashflowResponse(res);
       if (parsed.ok) {
         await fetchInvoices(() => activeIdentityKeyRef.current === authIdentityKey);
@@ -443,6 +442,19 @@ export default function AccountsPayable() {
   const downloadBill = (bill) => {
     const gst = Number(bill.gst_amount || 0);
     const gross = Number(bill.amount || 0);
+    const paidAmount = Number(bill.paid_amount || 0);
+    const balanceDue = Math.max(gross - paidAmount, 0);
+    if (paidAmount > 0 && balanceDue > 0) {
+      const paymentRows = (bill.payment_history || []).map((payment, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(payment.transaction_date || '')}</td><td>₹${Number(payment.amount || 0).toFixed(2)}</td><td>${escapeHtml(paymentModeLabel(payment.payment_mode))}</td><td>${escapeHtml(payment.reference_no || '')}</td></tr>`).join('');
+      const receiptHtml = `<!doctype html><html><head><title>Payment Receipt ${escapeHtml(bill.bill_number)}</title><style>body{font-family:Arial,sans-serif;color:#172033;padding:28px}.receipt{max-width:760px;margin:auto;border:1px solid #172033;padding:28px}h1{margin:0 0 8px}.muted{color:#64748b}.meta{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:24px 0}table{width:100%;border-collapse:collapse;margin-top:24px}th,td{border:1px solid #172033;padding:9px;text-align:left}th{background:#eef2f7}.totals{margin:24px 0 0 auto;width:300px}.total{font-weight:bold;font-size:16px}</style></head><body><div class="receipt"><h1>PAYMENT RECEIPT</h1><p class="muted">Partial payment received against vendor bill</p><div class="meta"><div><b>Bill No:</b> ${escapeHtml(bill.bill_number)}</div><div><b>Bill Date:</b> ${escapeHtml(bill.bill_date)}</div><div><b>Vendor:</b> ${escapeHtml(bill.cashflow_entities?.name || bill.party_details?.vendor_name)}</div><div><b>GSTIN:</b> ${escapeHtml(bill.cashflow_entities?.gstin || bill.party_details?.vendor_gstin)}</div></div><table><thead><tr><th>No.</th><th>Date</th><th>Amount</th><th>Mode</th><th>Reference</th></tr></thead><tbody>${paymentRows}</tbody></table><div class="totals"><div>Total bill amount: ₹${gross.toFixed(2)}</div><div>Amount paid to date: ₹${paidAmount.toFixed(2)}</div><div class="total">Balance due: ₹${balanceDue.toFixed(2)}</div></div></div><script>window.print()</script></body></html>`;
+      const receiptWindow = window.open('', '_blank', 'width=1000,height=800');
+      if (!receiptWindow) return;
+      receiptWindow.document.open();
+      receiptWindow.document.write(receiptHtml);
+      receiptWindow.document.close();
+      receiptWindow.document.title = `Payment Receipt ${bill.bill_number || ''}`;
+      return;
+    }
     const net = Number(bill.amount_before_gst || Math.max(gross - gst, 0));
     const items = Array.isArray(bill.line_items) && bill.line_items.length
       ? bill.line_items
@@ -469,12 +481,15 @@ export default function AccountsPayable() {
         </button>
       </div>
 
-      <div className="mb-7 flex flex-wrap gap-6">
-        <div className="flex-1 min-w-[280px] rounded-2xl border-2 border-dashed border-slate-200 bg-white p-8 text-center shadow-card">
-          <FileUp className="mx-auto h-8 w-8 text-secondary" aria-hidden="true" />
-          <h3 className="mt-3 text-lg font-semibold text-primary">Upload Vendor Invoice</h3>
-            <p className="mt-1 text-sm text-muted">Upload PDF, image, or Excel. AI extracts everything automatically.</p>
-          <label className="mt-4 inline-block">
+      <div className="mb-7 flex flex-col gap-6">
+        <div className="rounded-2xl border-2 border-dashed border-slate-200 bg-white px-6 py-5 shadow-card sm:px-8">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-3">
+            <FileUp className="h-8 w-8 shrink-0 text-secondary" aria-hidden="true" />
+            <div className="min-w-[220px] flex-1">
+              <h3 className="text-lg font-semibold text-primary">Upload Vendor Invoice</h3>
+              <p className="mt-1 text-sm text-muted">Upload PDF, image, or Excel. AI extracts everything automatically.</p>
+            </div>
+          <label className="inline-block shrink-0">
             <span className="sr-only">Upload invoice file</span>
             <input
               type="file"
@@ -483,6 +498,7 @@ export default function AccountsPayable() {
               className="mx-auto block text-sm text-text file:mr-3 file:rounded-lg file:border-0 file:bg-primary file:px-3.5 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-primary-hover"
             />
           </label>
+          </div>
 
           {ocrLoading && (
             <div className="mt-4 inline-flex items-center gap-2 rounded-xl bg-blue-50 px-4 py-2.5 text-sm font-semibold text-secondary">
@@ -507,7 +523,7 @@ export default function AccountsPayable() {
           )}
         </div>
 
-        <div className="flex-[2] min-w-[420px] rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-sky-50/60 p-6 shadow-card sm:p-8">
+        <div className="w-full rounded-2xl border border-slate-200 bg-gradient-to-br from-white to-sky-50/60 p-6 shadow-card sm:p-8">
           <h3 className="mb-5 text-lg font-semibold text-primary">Verify &amp; Apply Tax</h3>
           <form onSubmit={handleSaveInvoice} className="grid grid-cols-1 gap-5 sm:grid-cols-2">
             {FIELD_ROWS.map(([label, name, type]) => (
@@ -519,8 +535,7 @@ export default function AccountsPayable() {
                   name={name}
                   value={formData[name]}
                   onChange={handleInputChange}
-                  readOnly={['amount_before_gst', 'gst_amount', 'total_amount'].includes(name)}
-                  className={`input-ui h-12 ${['amount_before_gst', 'gst_amount', 'total_amount'].includes(name) ? 'bg-slate-50' : ''}`}
+                  className="input-ui h-12"
                 />
               </div>
             ))}
@@ -530,14 +545,14 @@ export default function AccountsPayable() {
             </div>
             <div className="col-span-full">
               <label className="label-ui">Invoice Line Items</label>
-              <div className="hidden items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-muted md:grid md:grid-cols-[1.2fr_1.5fr_0.8fr_0.6fr_0.8fr_0.9fr_auto]">
+              <div className="hidden items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-muted md:grid md:grid-cols-[minmax(0,1.8fr)_minmax(0,2.4fr)_minmax(7rem,.9fr)_minmax(4rem,.55fr)_minmax(7rem,.8fr)_minmax(8rem,.9fr)_auto]">
                 <span>Item Name</span><span>Description</span><span>Price (₹)</span><span>Qty</span><span>Discount (%)</span><span>Total</span><span aria-hidden="true" />
               </div>
               <div className="grid gap-2">
                 {lineItems.map((item, index) => (
-                  <div key={`ap-line-item-${index}`} className="grid items-end gap-2 md:grid-cols-[1.2fr_1.5fr_0.8fr_0.6fr_0.8fr_0.9fr_auto]">
-                    <input type="text" value={item.itemName} onChange={(e) => updateLineItem(index, 'itemName', e.target.value)} placeholder="Item name" className="input-ui" />
-                    <input type="text" value={item.description} onChange={(e) => updateLineItem(index, 'description', e.target.value)} placeholder="Description" className="input-ui" />
+                  <div key={`ap-line-item-${index}`} className="grid items-end gap-2 md:grid-cols-[minmax(0,1.8fr)_minmax(0,2.4fr)_minmax(7rem,.9fr)_minmax(4rem,.55fr)_minmax(7rem,.8fr)_minmax(8rem,.9fr)_auto]">
+                    <AutoGrowTextarea value={item.itemName} onChange={(e) => updateLineItem(index, 'itemName', e.target.value)} placeholder="Item name" />
+                    <AutoGrowTextarea value={item.description} onChange={(e) => updateLineItem(index, 'description', e.target.value)} placeholder="Description" />
                     <input type="number" min="0" step="0.001" value={item.unitPrice || ''} onChange={(e) => updateLineItem(index, 'unitPrice', e.target.value)} placeholder="Price" className="input-ui" />
                     <input type="number" min="0" step="0.001" value={item.quantity || ''} onChange={(e) => updateLineItem(index, 'quantity', e.target.value)} placeholder="Qty" className="input-ui" />
                     <input type="number" min="0" max="100" step="0.01" value={item.discount || ''} onChange={(e) => updateLineItem(index, 'discount', e.target.value)} placeholder="Discount %" className="input-ui" />
@@ -548,6 +563,10 @@ export default function AccountsPayable() {
               </div>
               <button type="button" onClick={() => setLineItems((previous) => [...previous, { ...emptyLineItem }])} className="btn-ui btn-ui-sm btn-ui-neutral mt-2.5"><Plus className="h-3.5 w-3.5" />Add Another Item</button>
               <div className="mt-4 border-t border-slate-200 pt-3 text-right text-base font-bold text-primary">Subtotal: ₹{subTotal.toFixed(3)}</div>
+            </div>
+            <div className="col-span-full mt-2 border-t border-slate-200 pt-5">
+              <h4 className="text-base font-semibold text-primary">Totals &amp; Tax</h4>
+              <p className="mt-1 text-sm text-muted">Review the calculated amount after adding all line items.</p>
             </div>
             <div>
               <label className="label-ui" htmlFor="ap-gst_mode">GST Calculation</label>
@@ -577,11 +596,21 @@ export default function AccountsPayable() {
                 <option value="194J_PROF">194J Professional</option>
               </select>
             </div>
+            {[
+              ['Total Amount Before GST', 'amount_before_gst'],
+              ['GST Total', 'gst_amount'],
+              ['Gross Total (Net + GST)', 'total_amount'],
+            ].map(([label, name]) => (
+              <div key={name}>
+                <label className="label-ui" htmlFor={`ap-${name}`}>{label}</label>
+                <input id={`ap-${name}`} type="number" name={name} value={formData[name]} readOnly className="input-ui h-12 bg-slate-50" />
+              </div>
+            ))}
 
             <div className="col-span-full rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">Confirm every vendor, invoice number, date, tax field, line item, and total before saving this bill.</div>
             <button type="submit" className="btn-ui btn-ui-primary col-span-full h-12">
               <ShieldCheck className="h-4 w-4" />
-              Approve &amp; Save Bill
+              Save Bill
             </button>
           </form>
         </div>
@@ -606,36 +635,23 @@ export default function AccountsPayable() {
                 const storedAmount = +inv.amount || 0;
                 const netBeforeGst = +(inv.amount_before_gst || Math.max(storedAmount - gst, 0));
                 const gross = netBeforeGst + gst;
-                const pending = inv.status === 'pending';
-                const approving = approvingId === inv.id;
                 return (
                   <tr key={inv.id}>
                     <td className="leading-tight"><span className="block font-semibold text-primary">{vendor}</span><span className="mt-1 block text-xs text-muted">Bill #: {inv.bill_number || '—'}</span></td>
                     <td className="text-xs text-muted">{inv.bill_date || '—'}</td>
                     <td className="text-xs font-semibold text-primary">{inv.due_date || '—'}</td>
                     <td className="font-semibold text-primary tabular-nums"><details><summary className="cursor-pointer">₹{gross.toLocaleString('en-IN')}</summary><span className="block text-xs text-muted">Net ₹{netBeforeGst.toLocaleString('en-IN')} · GST ₹{gst.toLocaleString('en-IN')} · TDS ₹{(+inv.tds_amount || 0).toLocaleString('en-IN')}</span></details></td>
-                    <td className="font-bold text-amber-700 tabular-nums">₹{Number(inv.balance_due ?? gross).toLocaleString('en-IN')}</td>
+                      <td className="font-bold text-amber-700 tabular-nums"><span className="block">₹{Number(inv.balance_due ?? gross).toLocaleString('en-IN')}</span><span className="block text-xs font-normal text-muted">Paid ₹{Number(inv.paid_amount || 0).toLocaleString('en-IN')}</span></td>
                     <td>
-                       <span className={`badge-ui ${inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'badge-ui-success' : inv.aging_category === 'Overdue' ? 'badge-ui-danger' : inv.aging_category === 'Due Soon' ? 'badge-ui-warning' : 'badge-ui-success'}`}>{inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'Paid' : (inv.aging_label || inv.status)}</span>
+                        <span className={`badge-ui ${inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'badge-ui-success' : inv.aging_category === 'Overdue' ? 'badge-ui-danger' : inv.aging_category === 'Due Soon' ? 'badge-ui-warning' : 'badge-ui-success'}`}>{inv.status_label || (inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'Paid' : (inv.aging_label || inv.status))}</span>
+                        {inv.payment_history?.length > 0 && <details className="mt-1 text-xs text-muted"><summary className="cursor-pointer">Payment history</summary><div className="mt-1 space-y-1">{inv.payment_history.map((payment) => <div key={payment.id || `${payment.transaction_date}-${payment.amount}`}>{payment.transaction_date || '—'} · ₹{Number(payment.amount || 0).toLocaleString('en-IN')} · {paymentModeLabel(payment.payment_mode)}{payment.reference_no ? ` · ${payment.reference_no}` : ''}</div>)}</div></details>}
                     </td>
                     <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-12px_rgba(15,23,42,.35)]">
                       <button type="button" onClick={() => downloadBill(inv)} aria-label={`Download bill ${inv.bill_number || inv.id}`} title="Download bill" className="btn-ui btn-ui-sm btn-ui-info">
                         <Download className="h-3.5 w-3.5" />
                       </button>
                       {isAdmin && <><button type="button" onClick={() => startEditBill(inv)} aria-label="Edit bill" title="Edit bill" className="btn-ui btn-ui-sm btn-ui-secondary"><Edit2 className="h-3.5 w-3.5" /></button><button type="button" onClick={() => setAdminTarget({ id: inv.id, action: 'delete' })} aria-label="Delete bill" title="Delete bill" className="btn-ui btn-ui-sm btn-ui-danger"><Trash2 className="h-3.5 w-3.5" /></button></>}
-                      {pending && isAdmin ? (
-                        <button
-                          type="button"
-                          onClick={() => handleApproveBill(inv.id)}
-                          disabled={approving}
-                          className="btn-ui btn-ui-sm btn-ui-secondary"
-                        >
-                          {approving ? 'Approving…' : 'Approve'}
-                        </button>
-                      ) : (
-                        <span className="text-xs text-muted">-</span>
-                      )}
-                       {['approved', 'overdue'].includes(String(inv.status || '').toLowerCase()) && Number(inv.balance_due ?? gross) > 0 && (
+                       {Number(inv.balance_due ?? gross) > 0 && (
                          <button type="button" onClick={() => setPayBill(inv)} className="btn-ui btn-ui-sm btn-ui-info">Pay</button>
                       )}
                     </td>
@@ -657,7 +673,7 @@ export default function AccountsPayable() {
         key={payBill?.id || 'ap-pay'}
         open={Boolean(payBill)}
         onClose={() => setPayBill(null)}
-        onConfirm={async (amount) => { if (await handleRecordPayment(payBill, amount)) setPayBill(null); }}
+        onConfirm={async (amount, paymentMode, referenceNo) => { if (await handleRecordPayment(payBill, amount, paymentMode, referenceNo)) setPayBill(null); }}
         title="Pay Vendor"
         paymentAction="Pay"
         documentLabel="Bill"

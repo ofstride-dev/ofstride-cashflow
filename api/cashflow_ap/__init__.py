@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta
 from shared.db import get_supabase_client
 from shared.tax_engine_interface import calculate_tds, calculate_msme_due_date
-from shared.admin_auth import identity_can_approve, identity_can_use_cashflow, require_cashflow_tenant, resolve_identity_headers
+from shared.admin_auth import identity_can_access_record, identity_can_use_cashflow, require_cashflow_tenant, resolve_identity_headers
 from cashflow.ap import APRepository
 from shared.dedup import document_fingerprint, duplicate_key, normalize_invoice_number
 from shared.tenant import audit, TenantContext
@@ -404,8 +404,6 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             return func.HttpResponse(json.dumps({"ok": True, "data": response.data}), mimetype="application/json")
 
         if req.method == "POST" and action in {"update", "delete", "void"}:
-            if not identity_can_approve(identity):
-                return func.HttpResponse(json.dumps({"ok": False, "error": "Only owners, admins, or finance users can modify AP records."}), mimetype="application/json", status_code=403)
             data = req.get_json()
             bill_id = str(data.get("bill_id") or "").strip()
             reason = str(data.get("reason") or "").strip()
@@ -416,6 +414,8 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             if not current:
                 return func.HttpResponse(json.dumps({"ok": False, "error": "Bill not found."}), mimetype="application/json", status_code=404)
             record = current[0]
+            if not identity_can_access_record(identity, record.get("created_by")):
+                return func.HttpResponse(json.dumps({"ok": False, "error": "You can only modify bills you uploaded."}), mimetype="application/json", status_code=403)
             if action == "delete":
                 audit.record(supabase, tenant_context, "delete", "cashflow_bill", bill_id, "success", {"reason": reason, "comment": comment, "record": record})
                 supabase.table("cashflow_transactions").delete().eq("company_id", company_id).eq("bill_id", bill_id).execute()
@@ -612,107 +612,6 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 .execute()
             )
             
-            return func.HttpResponse(json.dumps({"ok": True, "data": bill_with_vendor.data}), mimetype="application/json")
-
-        # 4. POST /api/cashflow/ap/approve
-        elif req.method == "POST" and action == "approve":
-            auth = require_cashflow_tenant(req)
-            if not auth["ok"]:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": auth["error"]}),
-                    mimetype="application/json",
-                    status_code=auth["status_code"],
-                )
-            identity = auth.get("identity") or {}
-            company_id = str(identity.get("company_id") or "").strip()
-            if not company_id:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "Complete workspace onboarding before approving bills."}),
-                    mimetype="application/json",
-                    status_code=403,
-                )
-            if not identity_can_approve(identity):
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "Only owners or admins can approve bills."}),
-                    mimetype="application/json",
-                    status_code=403,
-                )
-            try:
-                data = req.get_json()
-            except ValueError:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "Request body must be valid JSON"}),
-                    mimetype="application/json",
-                    status_code=400,
-                )
-
-            bill_id = str(data.get("bill_id") or "").strip()
-            if not bill_id:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "bill_id is required"}),
-                    mimetype="application/json",
-                    status_code=400,
-                )
-
-            current = (
-                supabase.table('cashflow_bills')
-                .select('id,status')
-                .eq('company_id', company_id)
-                .eq('id', bill_id)
-                .limit(1)
-                .execute()
-            )
-            current_rows = current.data or []
-            if not current_rows:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "Bill not found"}),
-                    mimetype="application/json",
-                    status_code=404,
-                )
-
-            current_status = str(current_rows[0].get("status") or "")
-            if current_status == "approved":
-                approved = (
-                    supabase.table('cashflow_bills')
-                    .select('*, cashflow_entities(id, name, gstin)')
-                    .eq('company_id', company_id)
-                    .eq('id', bill_id)
-                    .single()
-                    .execute()
-                )
-                return func.HttpResponse(json.dumps({"ok": True, "data": approved.data}), mimetype="application/json")
-
-            if current_status != "pending":
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": f"Only pending bills can be approved. Current status: {current_status}"}),
-                    mimetype="application/json",
-                    status_code=400,
-                )
-
-            updated = (
-                supabase.table('cashflow_bills')
-                .update({"status": "approved"})
-                .eq('company_id', company_id)
-                .eq('id', bill_id)
-                .execute()
-            )
-
-            updated_rows = updated.data or []
-            if not updated_rows:
-                return func.HttpResponse(
-                    json.dumps({"ok": False, "error": "Unable to approve bill"}),
-                    mimetype="application/json",
-                    status_code=500,
-                )
-
-            bill_with_vendor = (
-                supabase.table('cashflow_bills')
-                .select('*, cashflow_entities(id, name, gstin)')
-                .eq('company_id', company_id)
-                .eq('id', bill_id)
-                .single()
-                .execute()
-            )
             return func.HttpResponse(json.dumps({"ok": True, "data": bill_with_vendor.data}), mimetype="application/json")
 
         return func.HttpResponse(

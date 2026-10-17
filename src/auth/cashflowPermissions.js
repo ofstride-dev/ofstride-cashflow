@@ -1,8 +1,12 @@
 export const CASHFLOW_ROLES = ["owner", "admin", "finance", "employee"];
 export const CASHFLOW_APPROVER_ROLES = ["owner", "admin", "finance"];
 
-function normalizeRole(role) {
+export function normalizeCashflowRole(role) {
   return String(role || "").trim().toLowerCase();
+}
+
+function normalizeRole(role) {
+  return normalizeCashflowRole(role);
 }
 
 export function canUseCashflow(profile) {
@@ -23,6 +27,14 @@ export function canCreatePayments(profile) {
 
 export function canViewExpenseAdminQueue(profile) {
   return canApproveCashflow(profile);
+}
+
+export function canViewFinancialWorkspace(profile) {
+  return canApproveCashflow(profile);
+}
+
+export function canViewCompanySettings(profile) {
+  return ["owner", "admin"].includes(normalizeCashflowRole(profile?.role));
 }
 
 export function hasCashflowRole(profile, requiredRoles) {

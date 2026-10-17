@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { cashflowFetch } from '../../services/cashflowApi';
 import { useCashflowAuth } from '../../context/CashflowAuthContext';
+import { canViewCompanySettings, canViewFinancialWorkspace } from '../../auth/cashflowPermissions';
 import CashflowLoadingScreen from './CashflowLoadingScreen';
 import { supabase } from '../../services/supabase';
 import ofstrideLogo from '../../assets/ofs-cashpuls-logo.png';
@@ -38,10 +39,10 @@ function initialsFor(nameOrEmail) {
   return source.slice(0, 2).toUpperCase();
 }
 
-function NavLinks({ isActivePath, onNavigate }) {
+function NavLinks({ isActivePath, onNavigate, canViewFinancial }) {
   return (
     <nav className="flex flex-col gap-1" aria-label="Cashflow modules">
-      {NAV_ITEMS.map((item) => {
+      {NAV_ITEMS.filter((item) => canViewFinancial || ['/cashflow/ap', '/cashflow/ar', '/cashflow/expense'].includes(item.path)).map((item) => {
         const isActive = isActivePath(item.path);
         const Icon = item.icon;
         return (
@@ -67,6 +68,8 @@ function NavLinks({ isActivePath, onNavigate }) {
 
 function CashflowShell() {
   const { session, profile, signOut, isAdmin, loading } = useCashflowAuth();
+  const canViewFinancial = canViewFinancialWorkspace(profile);
+  const canViewCompany = canViewCompanySettings(profile);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -216,7 +219,7 @@ function CashflowShell() {
             <p className="mt-5 text-[0.75rem] font-bold uppercase tracking-[0.16em] text-slate-500">Workspace</p>
           </Link>
         <div className="flex-1 overflow-y-auto px-3 py-4">
-          <NavLinks isActivePath={isActivePath} />
+          <NavLinks isActivePath={isActivePath} canViewFinancial={canViewFinancial} />
         </div>
         <div className="px-3 py-4 border-t border-white/10">
           {isAdmin && (
@@ -265,7 +268,7 @@ function CashflowShell() {
               </button>
             </div>
             <div className="flex-1 overflow-y-auto px-3 py-4">
-              <NavLinks isActivePath={isActivePath} onNavigate={() => setIsMobileNavOpen(false)} />
+              <NavLinks isActivePath={isActivePath} onNavigate={() => setIsMobileNavOpen(false)} canViewFinancial={canViewFinancial} />
             </div>
             <div className="px-3 py-4 border-t border-white/10">
               {isAdmin && (
@@ -308,29 +311,29 @@ function CashflowShell() {
               <div className="dashboard-page-chip"><span className="dashboard-page-dot" />{activeItem ? activeItem.label : displayName}</div>
             </div>
 
-            <button
+            {canViewFinancial && <button
               type="button"
               onClick={openExportModal}
               className="dashboard-export hidden sm:inline-flex items-center gap-2 px-3 py-2 rounded-xl border text-cyan-200 text-sm font-semibold transition-colors whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               GST Export
-            </button>
-            <button
+            </button>}
+            {canViewFinancial && <button
               type="button"
               onClick={openExportModal}
               aria-label="GST compliance export"
               className="dashboard-export sm:hidden inline-flex items-center justify-center p-2 rounded-xl border text-cyan-200"
             >
               <Download className="w-4 h-4" />
-            </button>
+            </button>}
 
             <div className="hidden md:flex items-center gap-2.5 pl-3 ml-1 border-l border-slate-200">
               <span className="dashboard-avatar flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold text-slate-950">
                 {initialsFor(profile?.full_name || userLabel)}
               </span>
               <div className="text-left leading-tight">
-                <button type="button" onClick={openCompanyModal} className="text-sm font-medium text-white truncate max-w-[160px] hover:text-cyan-200" title="Company billing details">{displayName}</button>
+                {canViewCompany ? <button type="button" onClick={openCompanyModal} className="text-sm font-medium text-white truncate max-w-[160px] hover:text-cyan-200" title="Company billing details">{displayName}</button> : <span className="text-sm font-medium text-white truncate max-w-[160px]">{displayName}</span>}
                 <p className="text-xs text-slate-500 truncate max-w-[160px]">{profile?.role || 'employee'}</p>
               </div>
             </div>

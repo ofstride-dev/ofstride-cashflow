@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import azure.functions as func
-from shared.admin_auth import require_cashflow_tenant
+from shared.admin_auth import require_cashflow_finance
 from shared.db import get_supabase_client
 
 try:
@@ -438,7 +438,7 @@ def _recent(req: func.HttpRequest, auth: dict[str, Any]) -> func.HttpResponse:
 
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
-    auth = require_cashflow_tenant(req)
+    auth = require_cashflow_finance(req)
     if not auth.get("ok"): return _error(auth.get("error", "Authentication required"), auth.get("status_code", 401))
     action = req.route_params.get("action") or ""
     try:

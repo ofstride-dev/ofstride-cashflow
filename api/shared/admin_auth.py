@@ -157,6 +157,14 @@ def identity_can_approve(identity: dict[str, Any] | None) -> bool:
     return can_approve_cashflow(identity)
 
 
+def identity_can_access_record(identity: dict[str, Any] | None, created_by: Any) -> bool:
+    """Allow privileged users all records and employees only their own."""
+    identity = identity or {}
+    if identity_can_approve(identity):
+        return True
+    return bool(created_by and str(created_by) == str(identity.get("user_id") or ""))
+
+
 def identity_can_use_cashflow(identity: dict[str, Any] | None) -> bool:
     """Return whether an identity may use company-scoped Cashflow operations.
 
@@ -218,6 +226,20 @@ def require_cashflow_tenant(req: func.HttpRequest) -> dict[str, Any]:
         "company_id": company_id,
         "tenant": tenant,
     }
+
+
+def require_cashflow_finance(req: func.HttpRequest) -> dict[str, Any]:
+    """Require a privileged role for company-wide financial data and actions."""
+    auth = require_cashflow_tenant(req)
+    if not auth.get("ok"):
+        return auth
+    if not identity_can_approve(auth.get("identity") or {}):
+        return {
+            "ok": False,
+            "status_code": 403,
+            "error": "Only owners, admins, or finance users can access the financial workspace.",
+        }
+    return auth
 
 
 def validate_identity_headers(req: func.HttpRequest) -> dict[str, Any]:

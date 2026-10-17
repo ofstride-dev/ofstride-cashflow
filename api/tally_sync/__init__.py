@@ -13,7 +13,7 @@ from pathlib import Path
 import azure.functions as func
 import pandas as pd
 
-from shared.admin_auth import require_cashflow_tenant
+from shared.admin_auth import require_cashflow_finance
 from shared.db import get_supabase_client
 from shared.tenant import audit, TenantContext
 
@@ -293,7 +293,7 @@ def _export(req, auth):
     return func.HttpResponse(ET.tostring(root, encoding="unicode"), mimetype="application/xml", headers={"Content-Disposition": 'attachment; filename="Bank_Receipts.xml"'})
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
-    auth = require_cashflow_tenant(req)
+    auth = require_cashflow_finance(req)
     if not auth.get("ok"): return _json_response({"ok": False, "error": auth.get("error", "Authentication required")}, auth.get("status_code", 401))
     try:
         if req.method == "POST" and req.route_params.get("action") == "import": return _import(req, auth)

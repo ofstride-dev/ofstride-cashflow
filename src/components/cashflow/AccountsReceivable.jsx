@@ -14,6 +14,8 @@ import { parseInvoiceSpreadsheet } from '../../services/invoiceDocumentParser';
 import DuplicateDocumentModal from './DuplicateDocumentModal';
 import AdminMutationModal from './AdminMutationModal';
 
+const paymentModeLabel = (mode) => ({ cash: 'Cash', neft_rtgs_imps: 'NEFT / RTGS / IMPS', upi: 'UPI', cheque: 'Cheque', card: 'Card', other: 'Other', bank_transfer: 'Bank transfer' }[String(mode || '').toLowerCase()] || mode || '—');
+
 const GST_SERVICE_RATES = [
   { value: '0', label: 'GST-exempt service (0%)' },
   { value: '5', label: 'Restaurant / transport service (5%)' },
@@ -54,6 +56,29 @@ function TableSkeleton() {
   );
 }
 
+function AutoGrowTextarea({ value, onChange, placeholder }) {
+  const textareaRef = useRef(null);
+  const resize = () => {
+    if (!textareaRef.current) return;
+    textareaRef.current.style.height = 'auto';
+    textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
+  };
+
+  useEffect(resize, [value]);
+
+  return (
+    <textarea
+      ref={textareaRef}
+      rows="1"
+      value={value}
+      onChange={onChange}
+      onInput={resize}
+      placeholder={placeholder}
+      className="input-ui min-h-12 resize-none overflow-hidden py-3"
+    />
+  );
+}
+
 function escapeHtml(value) { return String(value ?? '').replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character])); }
 function amountInWords(value) { return value ? `Rupees ${Number(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })} only` : ''; }
 
@@ -67,7 +92,6 @@ export default function AccountsReceivable() {
   const [saving, setSaving] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrStatus, setOcrStatus] = useState('');
-  const [approvingId, setApprovingId] = useState('');
   const [collectInvoice, setCollectInvoice] = useState(null);
   const [duplicateCandidate, setDuplicateCandidate] = useState(null);
   const [adminTarget, setAdminTarget] = useState(null);
@@ -150,9 +174,25 @@ export default function AccountsReceivable() {
     const discountAmount = Math.max(0, grossBeforeDiscount - subtotal);
     const gst = Number(invoice?.gst_amount || 0);
     const total = subtotal + gst;
-    const items = getInvoiceLineItems(invoice);
     const customer = invoice?.cashflow_entities?.name || '';
     const customerDetails = invoice?.party_details || {};
+    const paidAmount = Number(invoice?.paid_amount || 0);
+    const balanceDue = Math.max(total - paidAmount, 0);
+    if (paidAmount > 0 && balanceDue > 0) {
+      const paymentRows = (invoice?.payment_history || []).map((payment, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(payment.transaction_date || '')}</td><td>₹${Number(payment.amount || 0).toFixed(2)}</td><td>${escapeHtml(paymentModeLabel(payment.payment_mode))}</td><td>${escapeHtml(payment.reference_no || '')}</td></tr>`).join('');
+      const receiptHtml = `<!doctype html><html><head><meta charset="utf-8" /><title>Payment Receipt ${escapeHtml(invoice?.invoice_number)}</title><style>*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#172033;padding:28px}.receipt{max-width:760px;margin:auto;border:1px solid #172033;padding:28px}h1{margin:0 0 8px;font-size:24px}.muted{color:#64748b}.meta{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:24px 0}table{width:100%;border-collapse:collapse;margin-top:24px}th,td{border:1px solid #172033;padding:9px;text-align:left}th{background:#eef2f7}.totals{margin:24px 0 0 auto;width:300px}.total{font-weight:bold;font-size:16px}</style></head><body><div class="receipt"><h1>PAYMENT RECEIPT</h1><p class="muted">Partial payment received against sales invoice</p><div class="meta"><div><b>Invoice No:</b> ${escapeHtml(invoice?.invoice_number)}</div><div><b>Invoice Date:</b> ${escapeHtml(invoice?.invoice_date)}</div><div><b>Customer:</b> ${escapeHtml(customerDetails.customer_name || customer)}</div><div><b>GSTIN:</b> ${escapeHtml(customerDetails.customer_gstin || invoice?.cashflow_entities?.gstin)}</div></div><table><thead><tr><th>No.</th><th>Date</th><th>Amount</th><th>Mode</th><th>Reference</th></tr></thead><tbody>${paymentRows}</tbody></table><div class="totals"><div>Total invoice amount: ₹${total.toFixed(2)}</div><div>Amount collected to date: ₹${paidAmount.toFixed(2)}</div><div class="total">Balance due: ₹${balanceDue.toFixed(2)}</div></div></div><script>window.print()</script></body></html>`;
+      const receiptWindow = window.open('', '_blank', 'width=1000,height=800');
+      if (!receiptWindow) {
+        alert('Please allow pop-ups to download the payment receipt as a PDF.');
+        return;
+      }
+      receiptWindow.document.open();
+      receiptWindow.document.write(receiptHtml);
+      receiptWindow.document.close();
+      receiptWindow.document.title = `Payment Receipt ${invoice?.invoice_number || ''}`;
+      return;
+    }
+    const items = getInvoiceLineItems(invoice);
     const seller = companyDetails;
     const sellerName = seller.legal_name || seller.name || profile?.company_name || '';
     const tax = gst;
@@ -399,7 +439,7 @@ export default function AccountsReceivable() {
     }
   };
 
-  const handleRecordPayment = async (invoice, paymentAmount) => {
+  const handleRecordPayment = async (invoice, paymentAmount, paymentMode, referenceNo) => {
     const requestIdentityKey = authIdentityKey;
 
     try {
@@ -409,7 +449,8 @@ export default function AccountsReceivable() {
         body: JSON.stringify({
           invoice_id: invoice.id,
           amount: parseFloat(paymentAmount),
-          payment_mode: 'bank_transfer'
+          payment_mode: paymentMode,
+          reference_no: referenceNo,
         })
       });
       const parsed = await parseCashflowResponse(res);
@@ -424,31 +465,6 @@ export default function AccountsReceivable() {
     } catch (err) {
       console.error("Payment Failed:", err);
       alert("Failed to record payment.");
-    }
-  };
-
-  const handleApproveInvoice = async (invoiceId) => {
-    if (!invoiceId) return;
-    const requestIdentityKey = authIdentityKey;
-    setApprovingId(invoiceId);
-    try {
-      const res = await cashflowFetch('/cashflow/ar/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ invoice_id: invoiceId }),
-      });
-      const parsed = await parseCashflowResponse(res);
-      if (activeIdentityKeyRef.current !== requestIdentityKey) return;
-      if (parsed.ok && parsed.data) {
-        setInvoices((prev) => prev.map((inv) => (inv.id === invoiceId ? parsed.data : inv)));
-      } else {
-        throw new Error(parsed.error || `Server error ${parsed.status}`);
-      }
-    } catch (err) {
-      console.error("Approve Failed:", err);
-      alert("Failed to approve invoice.");
-    } finally {
-      if (activeIdentityKeyRef.current === requestIdentityKey) setApprovingId('');
     }
   };
 
@@ -558,42 +574,6 @@ export default function AccountsReceivable() {
             <input id="ar-due_date" type="date" name="due_date" value={formData.due_date} onChange={handleInputChange} required className="input-ui" />
           </div>
           <div>
-            <label className="label-ui" htmlFor="ar-amount">Amount Before Discount (₹)</label>
-            <input id="ar-amount" type="number" name="amount" value={formData.amount} readOnly required className="input-ui bg-slate-50" />
-          </div>
-          <div>
-            <label className="label-ui" htmlFor="ar-discount_percent">Discount (%)</label>
-            <input id="ar-discount_percent" type="number" name="discount_percent" min="0" max="100" step="0.01" value={formData.discount_percent} onChange={handleInputChange} placeholder="Optional" className="input-ui" />
-            <p className="mt-1 text-xs text-muted">GST is calculated after this discount.</p>
-          </div>
-          <div>
-            <label className="label-ui" htmlFor="ar-gst_mode">GST Calculation</label>
-            <select id="ar-gst_mode" name="gst_mode" value={formData.gst_mode} onChange={handleInputChange} className="input-ui">
-              <option value="percentage">Enter GST percentage</option>
-              <option value="service">Select service category</option>
-            </select>
-          </div>
-          <div>
-            <label className="label-ui" htmlFor="ar-gst_rate">{formData.gst_mode === 'service' ? 'Service GST Rate' : 'GST Rate (%)'}</label>
-            {formData.gst_mode === 'service' ? (
-              <select id="ar-gst_rate" name="gst_rate" value={formData.gst_rate} onChange={handleInputChange} className="input-ui">
-                {GST_SERVICE_RATES.map((rate) => <option key={rate.value} value={rate.value}>{rate.label}</option>)}
-              </select>
-            ) : (
-              <input id="ar-gst_rate" type="number" name="gst_rate" min="0" max="100" step="0.01" value={formData.gst_rate} onChange={handleInputChange} className="input-ui" />
-            )}
-          </div>
-          <div>
-            <label className="label-ui" htmlFor="ar-gst_amount">GST Amount (₹)</label>
-            <input id="ar-gst_amount" type="number" name="gst_amount" value={formData.gst_amount} readOnly className="input-ui bg-slate-50" aria-describedby="ar-gst-help" />
-            <p id="ar-gst-help" className="mt-1 text-xs text-muted">Calculated on the amount after discount and before GST.</p>
-          </div>
-          <div>
-            <label className="label-ui" htmlFor="ar-gross_total">Gross Total (₹)</label>
-            <input id="ar-gross_total" type="number" value={grossTotal.toFixed(3)} readOnly className="input-ui bg-slate-50" />
-            <p className="mt-1 text-xs text-muted">Subtotal plus GST.</p>
-          </div>
-          <div>
             <label className="label-ui" htmlFor="ar-irn_number">IRN Number</label>
             <input id="ar-irn_number" type="text" name="irn_number" value={formData.irn_number} onChange={handleInputChange} placeholder="Optional" className="input-ui" />
           </div>
@@ -604,7 +584,7 @@ export default function AccountsReceivable() {
 
           <div className="col-span-full">
             <label className="label-ui">Invoice Line Items</label>
-            <div className="hidden items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-muted md:grid md:grid-cols-[1.2fr_1.5fr_0.8fr_0.6fr_0.8fr_0.9fr_auto]">
+            <div className="hidden items-center gap-2 px-1 text-xs font-semibold uppercase tracking-wide text-muted md:grid md:grid-cols-[minmax(0,1.8fr)_minmax(0,2.4fr)_minmax(7rem,.9fr)_minmax(4rem,.55fr)_minmax(7rem,.8fr)_minmax(8rem,.9fr)_auto]">
               <span>Item Name</span>
               <span>Description</span>
               <span>Price (₹)</span>
@@ -615,21 +595,9 @@ export default function AccountsReceivable() {
             </div>
             <div className="grid gap-2">
               {lineItems.map((item, index) => (
-                <div key={`line-item-${index}`} className="grid items-end gap-2 md:grid-cols-[1.2fr_1.5fr_0.8fr_0.6fr_0.8fr_0.9fr_auto]">
-                  <input
-                    type="text"
-                    value={item.itemName}
-                    onChange={(e) => updateLineItem(index, 'itemName', e.target.value)}
-                    placeholder="Item name"
-                    className="input-ui"
-                  />
-                  <input
-                    type="text"
-                    value={item.description}
-                    onChange={(e) => updateLineItem(index, 'description', e.target.value)}
-                    placeholder="Description"
-                    className="input-ui"
-                  />
+                <div key={`line-item-${index}`} className="grid items-end gap-2 md:grid-cols-[minmax(0,1.8fr)_minmax(0,2.4fr)_minmax(7rem,.9fr)_minmax(4rem,.55fr)_minmax(7rem,.8fr)_minmax(8rem,.9fr)_auto]">
+                  <AutoGrowTextarea value={item.itemName} onChange={(e) => updateLineItem(index, 'itemName', e.target.value)} placeholder="Item name" />
+                  <AutoGrowTextarea value={item.description} onChange={(e) => updateLineItem(index, 'description', e.target.value)} placeholder="Description" />
                   <input
                     type="number"
                     min="0"
@@ -692,6 +660,47 @@ export default function AccountsReceivable() {
             </div>
           </div>
 
+          <div className="col-span-full mt-2 border-t border-slate-200 pt-5">
+            <h4 className="text-base font-semibold text-primary">Totals &amp; Tax</h4>
+            <p className="mt-1 text-sm text-muted">Review the calculated amount after adding all line items.</p>
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-discount_percent">Discount (%)</label>
+            <input id="ar-discount_percent" type="number" name="discount_percent" min="0" max="100" step="0.01" value={formData.discount_percent} onChange={handleInputChange} placeholder="Optional" className="input-ui" />
+            <p className="mt-1 text-xs text-muted">GST is calculated after this discount.</p>
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-gst_mode">GST Calculation</label>
+            <select id="ar-gst_mode" name="gst_mode" value={formData.gst_mode} onChange={handleInputChange} className="input-ui">
+              <option value="percentage">Enter GST percentage</option>
+              <option value="service">Select service category</option>
+            </select>
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-gst_rate">{formData.gst_mode === 'service' ? 'Service GST Rate' : 'GST Rate (%)'}</label>
+            {formData.gst_mode === 'service' ? (
+              <select id="ar-gst_rate" name="gst_rate" value={formData.gst_rate} onChange={handleInputChange} className="input-ui">
+                {GST_SERVICE_RATES.map((rate) => <option key={rate.value} value={rate.value}>{rate.label}</option>)}
+              </select>
+            ) : (
+              <input id="ar-gst_rate" type="number" name="gst_rate" min="0" max="100" step="0.01" value={formData.gst_rate} onChange={handleInputChange} className="input-ui" />
+            )}
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-amount">Amount Before Discount (₹)</label>
+            <input id="ar-amount" type="number" name="amount" value={formData.amount} readOnly required className="input-ui bg-slate-50" />
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-gst_amount">GST Amount (₹)</label>
+            <input id="ar-gst_amount" type="number" name="gst_amount" value={formData.gst_amount} readOnly className="input-ui bg-slate-50" aria-describedby="ar-gst-help" />
+            <p id="ar-gst-help" className="mt-1 text-xs text-muted">Calculated on the amount after discount and before GST.</p>
+          </div>
+          <div>
+            <label className="label-ui" htmlFor="ar-gross_total">Gross Total (₹)</label>
+            <input id="ar-gross_total" type="number" value={grossTotal.toFixed(3)} readOnly className="input-ui bg-slate-50" />
+            <p className="mt-1 text-xs text-muted">Subtotal plus GST.</p>
+          </div>
+
           <div className="col-span-full rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">Confirm every customer, invoice number, date, tax field, line item, and total before saving this invoice.</div>
           <div className="col-span-full flex flex-wrap items-center gap-2">
             <button type="submit" disabled={saving} className="btn-ui btn-ui-primary h-[45px]">
@@ -742,25 +751,17 @@ export default function AccountsReceivable() {
                     <td className="text-xs text-muted">{inv.invoice_date || '—'}</td>
                     <td className="text-xs font-semibold text-primary">{inv.due_date || '—'}</td>
                     <td className="font-semibold text-primary tabular-nums"><details><summary className="cursor-pointer">₹{total.toLocaleString('en-IN')}</summary><span className="block text-xs text-muted">Net ₹{net.toLocaleString('en-IN')} · GST ₹{gst.toLocaleString('en-IN')}</span></details></td>
-                    <td className="font-semibold text-amber-700 tabular-nums">₹{Number(inv.balance_due ?? total).toLocaleString('en-IN')}</td>
+                    <td className="font-semibold text-amber-700 tabular-nums"><span className="block">₹{Number(inv.balance_due ?? total).toLocaleString('en-IN')}</span><span className="block text-xs font-normal text-muted">Paid ₹{Number(inv.paid_amount || 0).toLocaleString('en-IN')}</span></td>
                     <td>
                       <span className={`badge-ui ${inv.status === 'paid' || Number(inv.balance_due ?? total) <= 0 ? 'badge-ui-success' : inv.aging_category === 'Overdue' ? 'badge-ui-danger' : inv.aging_category === 'Due Soon' ? 'badge-ui-warning' : 'badge-ui-success'}`}>
-                        {inv.status === 'paid' || Number(inv.balance_due ?? total) <= 0 ? 'Paid' : (inv.aging_label || inv.status)}
+                        {inv.status_label || (inv.status === 'paid' || Number(inv.balance_due ?? total) <= 0 ? 'Paid' : (inv.aging_label || inv.status))}
                       </span>
+                      {inv.payment_history?.length > 0 && <details className="mt-1 text-xs text-muted"><summary className="cursor-pointer">Payment history</summary><div className="mt-1 space-y-1">{inv.payment_history.map((payment) => <div key={payment.id || `${payment.transaction_date}-${payment.amount}`}>{payment.transaction_date || '—'} · ₹{Number(payment.amount || 0).toLocaleString('en-IN')} · {paymentModeLabel(payment.payment_mode)}{payment.reference_no ? ` · ${payment.reference_no}` : ''}</div>)}</div></details>}
                     </td>
                     <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-12px_rgba(15,23,42,.35)]">
                       <div className="flex flex-wrap items-center gap-2">
                         {isAdmin && <><button type="button" onClick={() => startEditInvoice(inv)} aria-label="Edit invoice" title="Edit invoice" className="btn-ui btn-ui-sm btn-ui-secondary"><Edit2 className="h-3.5 w-3.5" /></button><button type="button" onClick={() => setAdminTarget({ id: inv.id, action: 'delete' })} aria-label="Delete invoice" title="Delete invoice" className="btn-ui btn-ui-sm btn-ui-danger"><Trash2 className="h-3.5 w-3.5" /></button></>}
-                        {inv.status === 'pending' && !inv.is_proforma && isAdmin && (
-                          <button
-                            onClick={() => handleApproveInvoice(inv.id)}
-                            disabled={approvingId === inv.id}
-                            className="btn-ui btn-ui-sm btn-ui-secondary"
-                          >
-                            {approvingId === inv.id ? 'Approving...' : 'Approve'}
-                          </button>
-                        )}
-                        {['approved', 'overdue'].includes(String(inv.status || '').toLowerCase()) && Number(inv.balance_due ?? total) > 0 && !inv.is_proforma && (
+                        {Number(inv.balance_due ?? total) > 0 && !inv.is_proforma && (
                            <button onClick={() => setCollectInvoice(inv)} className="btn-ui btn-ui-sm btn-ui-info">
                             Collect
                           </button>
@@ -788,7 +789,7 @@ export default function AccountsReceivable() {
         key={collectInvoice?.id || 'ar-collect'}
         open={Boolean(collectInvoice)}
         onClose={() => setCollectInvoice(null)}
-        onConfirm={(amount) => handleRecordPayment(collectInvoice, amount)}
+        onConfirm={(amount, paymentMode, referenceNo) => handleRecordPayment(collectInvoice, amount, paymentMode, referenceNo)}
         documentLabel="Invoice"
         paymentAction="Collect"
         documentNumber={collectInvoice?.invoice_number}

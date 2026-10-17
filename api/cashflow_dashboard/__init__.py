@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 
 import azure.functions as func
 
-from shared.admin_auth import require_cashflow_tenant
+from shared.admin_auth import require_cashflow_finance
 from shared.api_contract import create_response
 from shared.db import get_supabase_client
 from shared.tenant import TenantContext
@@ -118,7 +118,7 @@ def _empty_dashboard(start_date, end_date, applied_period) -> dict:
 
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
-    auth = require_cashflow_tenant(req)
+    auth = require_cashflow_finance(req)
     if not auth["ok"]:
         return create_response(auth["status_code"], False, error=auth["error"])
     identity = auth.get("identity") or {}

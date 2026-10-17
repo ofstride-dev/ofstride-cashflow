@@ -12,6 +12,8 @@ export default function CollectAmountModal({
   paymentAction = "Collect",
 }) {
   const [value, setValue] = useState("");
+  const [paymentMode, setPaymentMode] = useState("cash");
+  const [referenceNo, setReferenceNo] = useState("");
 
   if (!open) return null;
 
@@ -28,7 +30,7 @@ export default function CollectAmountModal({
   const submit = (event) => {
     event.preventDefault();
     if (error) return;
-    onConfirm(amount);
+    onConfirm(amount, paymentMode, referenceNo.trim());
   };
 
   return (
@@ -57,6 +59,21 @@ export default function CollectAmountModal({
               aria-describedby="collect-amount-error"
             />
             <p id="collect-amount-error" className="mt-1 min-h-5 text-sm text-red-700" role="alert">{error}</p>
+          </div>
+          <div>
+            <label htmlFor="collect-payment-mode" className="mb-1 block text-sm font-medium text-primary">Mode of payment</label>
+            <select id="collect-payment-mode" value={paymentMode} onChange={(event) => setPaymentMode(event.target.value)} className="input-ui w-full">
+              <option value="cash">Cash</option>
+              <option value="neft_rtgs_imps">NEFT / RTGS / IMPS</option>
+              <option value="upi">UPI</option>
+              <option value="cheque">Cheque</option>
+              <option value="card">Card</option>
+              <option value="other">Other</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="collect-reference" className="mb-1 block text-sm font-medium text-primary">Reference (optional)</label>
+            <input id="collect-reference" value={referenceNo} onChange={(event) => setReferenceNo(event.target.value)} className="input-ui w-full" placeholder="UTR, cheque number, or note" />
           </div>
           <div className="flex justify-end gap-3">
             <button type="button" onClick={onClose} className="btn-ui btn-ui-neutral">Cancel</button>
