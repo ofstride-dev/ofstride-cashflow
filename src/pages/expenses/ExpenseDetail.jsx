@@ -134,6 +134,9 @@ function ExpenseDetail() {
   }
 
   const availableTransitions = VALID_STATUS_TRANSITIONS[expense.status] || [];
+  const lineItems = Array.isArray(expense.line_items) && expense.line_items.length > 0
+    ? expense.line_items
+    : [{ amount: expense.amount, category: expense.category, description: expense.description }];
 
   return (
     <div className="bg-surface">
@@ -180,6 +183,28 @@ function ExpenseDetail() {
                 </div>
               ))}
             </dl>
+          </div>
+
+          <div className="bg-white rounded-2xl p-6 shadow-sm">
+            <div className="flex items-center justify-between gap-3 mb-4">
+              <h2 className="text-lg font-semibold text-primary">Expense breakdown</h2>
+              <span className="text-xs font-medium text-muted">
+                {lineItems.length} item{lineItems.length === 1 ? "" : "s"}
+              </span>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {lineItems.map((item, index) => (
+                <div key={`${item.category}-${index}`} className="flex items-start justify-between gap-4 py-3 first:pt-0 last:pb-0">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-primary">{item.category}</p>
+                    <p className="text-sm text-muted mt-0.5">{item.description || "—"}</p>
+                  </div>
+                  <p className="shrink-0 text-sm font-semibold text-primary">
+                    {expense.currency} {Number(item.amount).toFixed(2)}
+                  </p>
+                </div>
+              ))}
+            </div>
           </div>
 
           <div className="bg-white rounded-2xl p-6 shadow-sm">

@@ -167,11 +167,11 @@ def _save_purchase_bill(client, company_id, vendor_id, number, date_value, amoun
 def _dashboard(client, company_id):
     invoices = client.table("cashflow_invoices").select("amount,gst_amount").eq("company_id", company_id).in_("status", ["pending", "approved", "overdue"]).execute().data or []
     bills = client.table("cashflow_bills").select("amount,gst_amount").eq("company_id", company_id).in_("status", ["pending", "approved", "overdue"]).execute().data or []
-    transactions = client.table("cashflow_transactions").select("amount,transaction_type").eq("company_id", company_id).execute().data or []
+    transactions = client.table("cashflow_transactions").select("amount,transaction_type").eq("company_id", company_id).is_("voided_at", "null").execute().data or []
     inflow = sum(float(row.get("amount") or 0) for row in transactions if row.get("transaction_type") == "INFLOW")
     outflow = sum(float(row.get("amount") or 0) for row in transactions if row.get("transaction_type") == "OUTFLOW")
     invoice_ids = [row.get("id") for row in invoices if row.get("id")]
-    payments = client.table("cashflow_transactions").select("invoice_id,amount").eq("company_id", company_id).in_("invoice_id", invoice_ids).execute().data or [] if invoice_ids else []
+    payments = client.table("cashflow_transactions").select("invoice_id,amount").eq("company_id", company_id).is_("voided_at", "null").in_("invoice_id", invoice_ids).execute().data or [] if invoice_ids else []
     paid_by_invoice = {}
     for payment in payments:
         paid_by_invoice[payment.get("invoice_id")] = paid_by_invoice.get(payment.get("invoice_id"), 0) + float(payment.get("amount") or 0)
@@ -263,7 +263,7 @@ def _import(req, auth):
                     else:
                         existing_payment_query = existing_payment_query.is_("bill_id", "null")
                     existing_payment = existing_payment_query.limit(1).execute().data or []
-                    payment_payload = {"company_id": company_id, "transaction_date": date_value, "amount": payment_amount, "transaction_type": transaction_type, "payment_mode": "tally", "reference_no": number, "tally_voucher_number": number, "tally_remote_id": source["remote_id"], "category": "Cash Collected" if voucher_type == "receipt" else "Cash Disbursed", "created_by": identity.get("user_id"), "invoice_id": linked_invoice_id, "bill_id": linked_bill_id}
+                    payment_payload = {"company_id": company_id, "transaction_date": date_value, "amount": payment_amount, "transaction_type": transaction_type, "payment_mode": "tally", "reference_no": number, "tally_voucher_number": number, "tally_remote_id": source["remote_id"], "category": "Cash Collected" if voucher_type == "receipt" else "Cash Disbursed", "created_by": identity.get("user_id"), "invoice_id": linked_invoice_id, "bill_id": linked_bill_id, "voided_at": None, "voided_by": None, "void_reason": None}
                     if existing_payment:
                         client.table("cashflow_transactions").update(payment_payload).eq("company_id", company_id).eq("id", existing_payment[0]["id"]).execute()
                     else:
@@ -287,7 +287,7 @@ def _export(req, auth):
         for row in rows:
             voucher = ET.SubElement(request, "VOUCHER", VCHTYPE="Sales"); ET.SubElement(voucher, "VOUCHERNUMBER").text = _text(row.get("invoice_number")); ET.SubElement(voucher, "DATE").text = _text(row.get("invoice_date", "")).replace("-", ""); ET.SubElement(voucher, "AMOUNT").text = str(row.get("amount") or 0)
         return func.HttpResponse(ET.tostring(root, encoding="unicode"), mimetype="application/xml", headers={"Content-Disposition": 'attachment; filename="Sales_Vouchers.xml"'})
-    rows = client.table("cashflow_transactions").select("transaction_date,amount,transaction_type,reference_no").eq("company_id", company_id).execute().data or []; root = ET.Element("ENVELOPE"); body = ET.SubElement(root, "BODY"); data = ET.SubElement(body, "IMPORTDATA"); request = ET.SubElement(data, "REQUESTDATA")
+    rows = client.table("cashflow_transactions").select("transaction_date,amount,transaction_type,reference_no").eq("company_id", company_id).is_("voided_at", "null").execute().data or []; root = ET.Element("ENVELOPE"); body = ET.SubElement(root, "BODY"); data = ET.SubElement(body, "IMPORTDATA"); request = ET.SubElement(data, "REQUESTDATA")
     for row in rows:
         voucher = ET.SubElement(request, "VOUCHER", VCHTYPE="Receipt" if row.get("transaction_type") == "INFLOW" else "Payment"); ET.SubElement(voucher, "VOUCHERNUMBER").text = _text(row.get("reference_no")); ET.SubElement(voucher, "DATE").text = _text(row.get("transaction_date", "")).replace("-", ""); ET.SubElement(voucher, "AMOUNT").text = str(row.get("amount") or 0)
     return func.HttpResponse(ET.tostring(root, encoding="unicode"), mimetype="application/xml", headers={"Content-Disposition": 'attachment; filename="Bank_Receipts.xml"'})

@@ -2,6 +2,7 @@ import azure.functions as func
 import json
 import logging
 from datetime import datetime, timedelta
+from uuid import UUID
 from shared.db import get_supabase_client
 from shared.admin_auth import identity_can_access_record, require_cashflow_tenant
 from cashflow.ar import ARRepository, MissingTableError
@@ -238,6 +239,14 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 invoice_number = f"{invoice_number}-DUP-{int(datetime.now().timestamp())}"
                 dedup_fingerprint = f"{dedup_fingerprint}-override-{identity.get('user_id')}-{int(datetime.now().timestamp())}"
 
+            invoice_status = str(data.get("status") or "").strip().lower() or "pending"
+            if invoice_status not in {"draft", "pending", "approved", "paid", "overdue", "cancelled"}:
+                return func.HttpResponse(
+                    _safe_json({"ok": False, "error": "status must be one of draft, pending, approved, paid, overdue, or cancelled."}),
+                    mimetype="application/json",
+                    status_code=400,
+                )
+
             new_invoice = {
                 "company_id": company_id,
                 "customer_id": customer_id,
@@ -249,7 +258,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 "due_date": due_date,
                 "amount": taxable_amount,
                 "gst_amount": gst_amount,
-                "status": data.get("status", "pending"),
+                "status": invoice_status,
                 "irn_number": data.get("irn_number", None),
                 "is_proforma": False,
                 "discount_percent": discount_percent,
@@ -315,37 +324,31 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 return func.HttpResponse(_safe_json({"ok": False, "error": "Invoice not found"}), mimetype="application/json", status_code=404)
 
             invoice = invoice_rows[0]
-            current_status = str(invoice.get("status") or "")
             if not identity_can_access_record(identity, invoice.get("created_by")):
-                return func.HttpResponse(_safe_json({"ok": False, "error": "You can only collect on invoices you uploaded."}), mimetype="application/json", status_code=403)
-            if current_status == "paid":
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Invoice is already paid"}), mimetype="application/json", status_code=400)
+                return func.HttpResponse(_safe_json({"ok": False, "error": "Only the invoice creator or workspace finance admins can collect on this invoice."}), mimetype="application/json", status_code=403)
 
             requested_amount = _to_float(data.get("amount"), 0.0)
             if requested_amount <= 0:
                 return func.HttpResponse(_safe_json({"ok": False, "error": "A positive payment amount is required"}), mimetype="application/json", status_code=400)
-            tx_sum_res = supabase.table('cashflow_transactions').select('amount').eq('company_id', company_id).eq('invoice_id', invoice_id).execute()
-            already_collected = sum(_to_float(t.get("amount"), 0.0) for t in (tx_sum_res.data or []))
-            invoice_total = round(_to_float(invoice.get("amount"), 0.0) + _to_float(invoice.get("gst_amount"), 0.0), 2)
-            if requested_amount > max(invoice_total - already_collected, 0):
-                return func.HttpResponse(_safe_json({"ok": False, "error": "Payment amount cannot exceed the remaining balance due"}), mimetype="application/json", status_code=400)
             payment_mode = str(data.get("payment_mode") or "").strip().lower()
             if payment_mode not in PAYMENT_MODES:
                 return func.HttpResponse(_safe_json({"ok": False, "error": "payment_mode must be one of cash, neft_rtgs_imps, upi, cheque, card, or other"}), mimetype="application/json", status_code=400)
-
-            new_transaction = {
-                "company_id": company_id,
-                "invoice_id": invoice_id,
-                "transaction_date": data.get("transaction_date", datetime.now().strftime("%Y-%m-%d")),
-                "amount": requested_amount,
-                "transaction_type": "INFLOW",
-                "payment_mode": payment_mode,
-                "reference_no": data.get("reference_no", ""),
-                "created_by": identity.get("user_id"),
-            }
-
             try:
-                response = supabase.table('cashflow_transactions').insert(new_transaction).execute()
+                idempotency_key = str(UUID(str(data.get("idempotency_key"))))
+            except (TypeError, ValueError, AttributeError):
+                return func.HttpResponse(_safe_json({"ok": False, "error": "A valid idempotency_key is required."}), mimetype="application/json", status_code=400)
+            try:
+                response = supabase.rpc("create_cashflow_payment", {
+                    "p_company_id": company_id,
+                    "p_actor_id": identity.get("user_id"),
+                    "p_document_type": "invoice",
+                    "p_document_id": invoice_id,
+                    "p_amount": requested_amount,
+                    "p_payment_mode": payment_mode,
+                    "p_reference_no": data.get("reference_no", ""),
+                    "p_transaction_date": data.get("transaction_date", datetime.now().strftime("%Y-%m-%d")),
+                    "p_idempotency_key": idempotency_key,
+                }).execute()
             except Exception as collect_error:
                 if _is_missing_table_error(collect_error):
                     return func.HttpResponse(
@@ -353,32 +356,24 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                         mimetype="application/json",
                         status_code=500,
                     )
-                raise
+                logging.exception("Could not record an idempotent AR collection")
+                return func.HttpResponse(_safe_json({"ok": False, "error": str(collect_error)}), mimetype="application/json", status_code=409)
 
-            total_collected = round(sum(_to_float(t.get("amount"), 0.0) for t in (tx_sum_res.data or [])), 2)
-            total_collected = round(total_collected + requested_amount, 2)
-
-            updated_invoice = None
-            if total_collected >= invoice_total and invoice_total > 0:
-                paid_update = (
-                    supabase.table('cashflow_invoices')
-                    .update({"status": "paid"})
-                    .eq('company_id', company_id)
-                    .eq('id', invoice_id)
-                    .execute()
-                )
-                updated_rows = paid_update.data or []
-                updated_invoice = updated_rows[0] if updated_rows else None
+            payment_result = response.data
+            if isinstance(payment_result, list):
+                payment_result = payment_result[0] if payment_result else None
+            if not isinstance(payment_result, dict) or not payment_result.get("transaction"):
+                return func.HttpResponse(_safe_json({"ok": False, "error": "The payment service returned an invalid response."}), mimetype="application/json", status_code=500)
 
             return func.HttpResponse(
                 _safe_json(
                     {
                         "ok": True,
                         "data": {
-                            "transaction": response.data[0],
-                            "invoice_status": updated_invoice.get("status") if updated_invoice else current_status,
-                            "total_collected": total_collected,
-                            "invoice_total": invoice_total,
+                            **payment_result,
+                            "invoice_status": payment_result.get("document_status"),
+                            "total_collected": payment_result.get("total_paid"),
+                            "invoice_total": payment_result.get("gross_amount"),
                         },
                     }
                 ),

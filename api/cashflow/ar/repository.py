@@ -28,9 +28,19 @@ class ARRepository:
                 query = query.eq("created_by", context.user_id)
             response = query.order("created_at", desc=True).execute()
             invoice_ids = [row.get("id") for row in (response.data or []) if row.get("id")]
-            payments = self._client.table("cashflow_transactions").select("invoice_id,amount,payment_mode,transaction_date,reference_no,created_by").eq("company_id", context.company_id).in_("invoice_id", invoice_ids).execute() if invoice_ids else None
+            payments = self._client.table("cashflow_transactions").select("id,invoice_id,amount,payment_mode,transaction_date,reference_no,created_by,voided_at,void_reason,tally_remote_id,tally_voucher_number").eq("company_id", context.company_id).in_("invoice_id", invoice_ids).execute() if invoice_ids else None
+            payment_rows = (payments.data if payments else []) or []
+            payment_ids = [row.get("id") for row in payment_rows if row.get("id")]
+            changes = self._client.table("cashflow_payment_changes").select("transaction_id,action,reason,before_data,after_data,created_at").eq("company_id", context.company_id).in_("transaction_id", payment_ids).order("created_at").execute() if payment_ids else None
+            change_history = {}
+            for change in (changes.data if changes else []) or []:
+                change_history.setdefault(change.get("transaction_id"), []).append(change)
+            for payment in payment_rows:
+                payment["change_history"] = change_history.get(payment.get("id"), [])
             paid = {}
-            for row in (payments.data if payments else []) or []:
+            for row in payment_rows:
+                if row.get("voided_at"):
+                    continue
                 paid[row.get("invoice_id")] = paid.get(row.get("invoice_id"), 0) + float(row.get("amount") or 0)
             for row in response.data or []:
                 gross = float(row.get("amount") or 0) + float(row.get("gst_amount") or 0)

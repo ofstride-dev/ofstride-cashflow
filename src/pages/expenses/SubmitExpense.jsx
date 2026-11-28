@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useParams } from "react-router-dom";
-import { UploadCloud, ChevronDown, Trash2 } from "lucide-react";
+import { Plus, UploadCloud, ChevronDown, Trash2, X } from "lucide-react";
 import { useCashflowAuth } from "../../context/CashflowAuthContext";
 import { createExpense, getExpense, updateExpenseClaim, deleteExpense, EXPENSE_CATEGORIES } from "../../services/expenseService";
 import { extractReceiptData, uploadReceipt } from "../../services/attachmentService";
@@ -12,6 +12,16 @@ const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf
 const inputClass =
   "w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-secondary focus:ring-2 focus:ring-secondary/20 outline-none";
 
+function createEmptyLineItem() {
+  return {
+    id: `${Date.now()}-${Math.random()}`,
+    amount: "",
+    category: EXPENSE_CATEGORIES[0],
+    description: "",
+    receiptFile: null,
+  };
+}
+
 function SubmitExpense() {
   const { user, profile } = useCashflowAuth();
   const navigate = useNavigate();
@@ -19,10 +29,7 @@ function SubmitExpense() {
   const isEditing = Boolean(id);
 
   const [formData, setFormData] = useState({
-    amount: "",
     spend_date: "",
-    category: EXPENSE_CATEGORIES[0],
-    description: "",
     client_project: "",
     has_invoice: false,
     // GST / invoice fields — only relevant when has_invoice is true
@@ -33,7 +40,7 @@ function SubmitExpense() {
     sgst: "",
     igst: "",
   });
-  const [receiptFile, setReceiptFile] = useState(null);
+  const [lineItems, setLineItems] = useState([createEmptyLineItem()]);
   const [submitError, setSubmitError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [loadingClaim, setLoadingClaim] = useState(isEditing);
@@ -48,7 +55,24 @@ function SubmitExpense() {
         return;
       }
       setEditableClaim(true);
-      setFormData((previous) => ({ ...previous, ...Object.fromEntries(Object.keys(previous).map((key) => [key, claim[key] ?? previous[key]])) }));
+      setFormData((previous) => ({
+        ...previous,
+        ...Object.fromEntries(Object.keys(previous).map((key) => [key, claim[key] ?? previous[key]])),
+      }));
+      const savedLines = Array.isArray(claim.line_items) && claim.line_items.length > 0
+        ? claim.line_items
+        : [{
+            amount: claim.amount,
+            category: claim.category,
+            description: claim.description,
+          }];
+      setLineItems(savedLines.map((item) => ({
+        id: `${Date.now()}-${Math.random()}`,
+        amount: String(item.amount ?? ""),
+        category: item.category || EXPENSE_CATEGORIES[0],
+        description: item.description || "",
+        receiptFile: null,
+      })));
     }).catch((error) => setSubmitError(error?.message || "Could not load this claim."))
       .finally(() => setLoadingClaim(false));
   }, [id, user?.id]);
@@ -84,24 +108,32 @@ function SubmitExpense() {
     });
   };
 
-  const handleFileChange = (event) => {
+  const handleLineChange = (lineId, field, value) => {
+    setLineItems((items) => items.map((item) => (
+      item.id === lineId ? { ...item, [field]: value } : item
+    )));
+  };
+
+  const handleFileChange = (lineId, event) => {
     const file = event.target.files?.[0] ?? null;
     setSubmitError("");
     if (!file) {
-      setReceiptFile(null);
+      handleLineChange(lineId, "receiptFile", null);
       return;
     }
     if (!ALLOWED_TYPES.includes(file.type)) {
       setSubmitError("Only JPG, PNG, WEBP, or PDF receipts are allowed.");
-      setReceiptFile(null);
+      handleLineChange(lineId, "receiptFile", null);
+      event.target.value = "";
       return;
     }
     if (file.size <= 0 || file.size > MAX_RECEIPT_SIZE) {
       setSubmitError("Receipt file must be under 10 MB.");
-      setReceiptFile(null);
+      handleLineChange(lineId, "receiptFile", null);
+      event.target.value = "";
       return;
     }
-    setReceiptFile(file);
+    handleLineChange(lineId, "receiptFile", file);
   };
 
   const handleSubmit = async (event) => {
@@ -112,17 +144,24 @@ function SubmitExpense() {
       setSubmitError("Your session has expired. Please sign in again.");
       return;
     }
-    if (!formData.amount && !receiptFile) {
-      setSubmitError("Please enter a valid amount.");
+    if (lineItems.length === 0) {
+      setSubmitError("Add at least one expense to this claim.");
       return;
     }
-    if (!formData.spend_date && !receiptFile) {
-      setSubmitError("Please select the spend date.");
+    if (!formData.spend_date) {
+      setSubmitError("Please select the spend date for this claim.");
       return;
     }
-    if (!formData.description.trim() && !receiptFile) {
-      setSubmitError("Please add a short description for this expense.");
-      return;
+    for (let index = 0; index < lineItems.length; index += 1) {
+      const item = lineItems[index];
+      if ((!item.amount || Number(item.amount) <= 0) && !item.receiptFile) {
+        setSubmitError(`Enter a valid amount or attach a receipt for expense ${index + 1}.`);
+        return;
+      }
+      if (!item.description.trim() && !item.receiptFile) {
+        setSubmitError(`Add a description or attach a receipt for expense ${index + 1}.`);
+        return;
+      }
     }
 
     const companyId = profile?.company_id;
@@ -134,24 +173,40 @@ function SubmitExpense() {
     try {
       setSubmitting(true);
 
-      const receiptData = receiptFile ? await extractReceiptData(receiptFile) : {};
-      const amount = Number(formData.amount || receiptData.amount || 0);
-      const spendDate = formData.spend_date || receiptData.bill_date || "";
-      const description = formData.description.trim() || receiptData.vendor_name || "Receipt expense";
-      if (amount <= 0 || !spendDate) {
-        throw new Error("Azure Document Intelligence could not extract a valid amount and date from the receipt.");
-      }
+      const preparedItems = await Promise.all(lineItems.map(async (item, index) => {
+        const receiptData = item.receiptFile ? await extractReceiptData(item.receiptFile) : {};
+        const amount = Math.round(Number(item.amount || receiptData.amount || 0) * 100) / 100;
+        const description = item.description.trim() || receiptData.vendor_name || "Receipt expense";
+        if (!Number.isFinite(amount) || amount <= 0) {
+          throw new Error(`Enter a valid amount or upload a receipt with a readable amount for expense ${index + 1}.`);
+        }
+        return {
+          amount,
+          category: item.category,
+          description,
+          receiptFile: item.receiptFile,
+          receiptData,
+        };
+      }));
+      const receiptData = preparedItems.find((item) => item.receiptFile)?.receiptData || {};
+      const amount = preparedItems.reduce((total, item) => total + Math.round(item.amount * 100), 0) / 100;
+      const categories = [...new Set(preparedItems.map((item) => item.category))];
 
       const payload = {
         user_id: user.id,
         company_id: companyId,
         amount,
         currency: "INR",
-        spend_date: spendDate,
-        category: formData.category,
-        description,
+        spend_date: formData.spend_date,
+        category: categories.length === 1 ? categories[0] : "Multiple Categories",
+        description: `${preparedItems.length} expense${preparedItems.length === 1 ? "" : "s"}`,
         client_project: formData.client_project.trim() || null,
         has_invoice: formData.has_invoice,
+        line_items: preparedItems.map(({ amount: itemAmount, category, description: itemDescription }) => ({
+          amount: itemAmount,
+          category,
+          description: itemDescription,
+        })),
       };
 
       // Only include GST/invoice fields when the user said they have an invoice.
@@ -173,9 +228,9 @@ function SubmitExpense() {
 
       const expense = isEditing ? await updateExpenseClaim(id, payload) : await createExpense(payload);
 
-      if (receiptFile) {
-        await uploadReceipt(receiptFile, user.id, expense.id, companyId);
-      }
+      await Promise.all(preparedItems
+        .filter((item) => item.receiptFile)
+        .map((item) => uploadReceipt(item.receiptFile, user.id, expense.id, companyId)));
 
       navigate(`/cashflow/expense/${expense?.id || id}`);
     } catch (error) {
@@ -211,20 +266,7 @@ function SubmitExpense() {
             <form className="space-y-5" onSubmit={handleSubmit}>
               <div className="grid sm:grid-cols-2 gap-5">
                 <div>
-                  <label className="block text-sm font-medium text-primary mb-1">Amount (INR) *</label>
-                  <input
-                    name="amount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    required
-                    value={formData.amount}
-                    onChange={handleChange}
-                    className={inputClass}
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-primary mb-1">Spend Date *</label>
+                  <label className="block text-sm font-medium text-primary mb-1">Expense date *</label>
                   <input
                     name="spend_date"
                     type="date"
@@ -234,46 +276,117 @@ function SubmitExpense() {
                     className={inputClass}
                   />
                 </div>
+                <div>
+                  <label className="block text-sm font-medium text-primary mb-1">Client / Project</label>
+                  <input
+                    name="client_project"
+                    type="text"
+                    value={formData.client_project}
+                    onChange={handleChange}
+                    className={inputClass}
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-primary mb-1">Category *</label>
-                <select
-                  name="category"
-                  required
-                  value={formData.category}
-                  onChange={handleChange}
-                  className={`${inputClass} bg-white`}
-                >
-                  {EXPENSE_CATEGORIES.map((category) => (
-                    <option key={category} value={category}>
-                      {category}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-semibold text-primary">Expense items</h2>
+                    <p className="text-xs text-muted mt-1">Add each bill for this day. You can use a different category for every item.</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLineItems((items) => [...items, createEmptyLineItem()])}
+                    disabled={submitting}
+                    className="btn-ui btn-ui-sm btn-ui-secondary shrink-0"
+                  >
+                    <Plus className="w-4 h-4" /> Add item
+                  </button>
+                </div>
 
-              <div>
-                <label className="block text-sm font-medium text-primary mb-1">Description *</label>
-                <textarea
-                  name="description"
-                  rows={3}
-                  required
-                  value={formData.description}
-                  onChange={handleChange}
-                  className={inputClass}
-                />
-              </div>
+                {lineItems.map((item, index) => (
+                  <div key={item.id} className="rounded-xl border border-slate-200 p-4 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-semibold text-primary">Item {index + 1}</h3>
+                      {lineItems.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`Remove item ${index + 1}`}
+                          onClick={() => setLineItems((items) => items.filter((line) => line.id !== item.id))}
+                          disabled={submitting}
+                          className="inline-flex items-center gap-1 text-sm text-red-600 hover:text-red-700"
+                        >
+                          <X className="w-4 h-4" /> Remove
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-sm font-medium text-primary mb-1">Category *</label>
+                        <select
+                          required
+                          value={item.category}
+                          onChange={(event) => handleLineChange(item.id, "category", event.target.value)}
+                          className={`${inputClass} bg-white`}
+                        >
+                          {EXPENSE_CATEGORIES.map((category) => (
+                            <option key={category} value={category}>{category}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-sm font-medium text-primary mb-1">Amount (INR) *</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          required={!item.receiptFile}
+                          value={item.amount}
+                          onChange={(event) => handleLineChange(item.id, "amount", event.target.value)}
+                          className={inputClass}
+                          placeholder="0.00"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-primary mb-1">Description *</label>
+                      <input
+                        type="text"
+                        required={!item.receiptFile}
+                        value={item.description}
+                        onChange={(event) => handleLineChange(item.id, "description", event.target.value)}
+                        className={inputClass}
+                        placeholder="e.g. Taxi to client site"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-primary mb-1 flex items-center gap-2">
+                        <UploadCloud className="w-4 h-4" /> Receipt
+                      </label>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,application/pdf"
+                        onChange={(event) => handleFileChange(item.id, event)}
+                        className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white"
+                      />
+                      <p className="text-xs text-muted mt-2">
+                        {item.receiptFile ? item.receiptFile.name : "JPG, PNG, WEBP, or PDF. Images are compressed automatically."}
+                      </p>
+                    </div>
+                  </div>
+                ))}
 
-              <div>
-                <label className="block text-sm font-medium text-primary mb-1">Client / Project</label>
-                <input
-                  name="client_project"
-                  type="text"
-                  value={formData.client_project}
-                  onChange={handleChange}
-                  className={inputClass}
-                />
+                <div className="flex items-center justify-between rounded-xl bg-slate-50 px-4 py-3">
+                  <span className="font-semibold text-primary">Total expense claim</span>
+                  <span className="text-lg font-bold text-primary">
+                    INR {(lineItems.reduce((total, item) => total + Math.round((Number(item.amount) || 0) * 100), 0) / 100).toFixed(2)}
+                  </span>
+                </div>
+                {lineItems.some((item) => !item.amount && item.receiptFile) && (
+                  <p className="text-xs text-muted text-right">
+                    Blank amounts will be read from receipts when you submit.
+                  </p>
+                )}
               </div>
 
               {/* Invoice / GST section — only visible when the user has an invoice */}
@@ -384,21 +497,6 @@ function SubmitExpense() {
                     </div>
                   </div>
                 )}
-              </div>
-
-              <div>
-                <label className="block text-sm font-medium text-primary mb-1 flex items-center gap-2">
-                  <UploadCloud className="w-4 h-4" /> Receipt
-                </label>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,application/pdf"
-                  onChange={handleFileChange}
-                  className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-white"
-                />
-                <p className="text-xs text-muted mt-2">
-                  JPG, PNG, WEBP, or PDF. Images are compressed automatically.
-                </p>
               </div>
 
               <button

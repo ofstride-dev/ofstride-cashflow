@@ -1,3 +1,6 @@
+from datetime import datetime
+from uuid import UUID
+
 import azure.functions as func
 from shared.admin_auth import identity_can_access_record, require_cashflow_tenant
 from shared.api_contract import create_response
@@ -21,6 +24,21 @@ def _amount(value):
 
 
 PAYMENT_MODES = {"cash", "neft_rtgs_imps", "upi", "cheque", "card", "other"}
+
+
+def _rpc_data(result):
+    data = getattr(result, "data", None)
+    if isinstance(data, list):
+        return data[0] if data else None
+    return data
+
+
+def _rpc_failure(exc):
+    message = str(exc)
+    lowered = message.lower()
+    status = 409 if any(token in lowered for token in ("already", "cannot accept", "cancelled", "not found", "exceed")) else 400
+    return create_response(status, False, error=message)
+
 
 def main(req: func.HttpRequest) -> func.HttpResponse:
     action = req.route_params.get("action")
@@ -68,46 +86,122 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         if not parent.data:
             return create_response(404, False, error="Payment parent resource not found.")
         if not identity_can_access_record(auth.get("identity") or {}, parent.data[0].get("created_by")):
-            return create_response(403, False, error="You can only pay or collect on documents you uploaded.")
-        parent_status = str(parent.data[0].get("status") or "").lower()
-        if parent_status in {"cancelled", "paid"}:
-            return create_response(409, False, error="This document cannot accept another payment.")
-        existing = client.table("cashflow_transactions").select("amount").eq("company_id", context.company_id).eq("invoice_id" if invoice_id else "bill_id", resource_id).execute()
-        # AR stores net amount and GST separately; AP stores amount as the
-        # already-gross bill value, so GST must not be added twice for bills.
-        gross = float(parent.data[0].get("amount") or 0)
-        if resource_type == "invoice":
-            gross += float(parent.data[0].get("gst_amount") or 0)
-        already_paid = sum(float(row.get("amount") or 0) for row in (existing.data or []))
-        if amount > max(gross - already_paid, 0):
-            return create_response(400, False, error="Payment amount cannot exceed the remaining balance due.")
-        validation_error = repository.validate_payment(parent, amount, data.get("transaction_date"))
-        if validation_error:
-            return create_response(400, False, error=validation_error)
-        payload = {
-            "invoice_id": invoice_id or None,
-            "bill_id": bill_id or None,
-            "transaction_date": data.get("transaction_date"),
-            "amount": amount,
-            "payment_mode": payment_mode,
-            "reference_no": data.get("reference_no") or "",
-        }
+            return create_response(403, False, error="Only the document creator or workspace finance admins can pay or collect on this document.")
+        transaction_date = data.get("transaction_date")
+        if transaction_date:
+            try:
+                datetime.strptime(str(transaction_date)[:10], "%Y-%m-%d")
+            except ValueError:
+                return create_response(400, False, error="Invalid transaction_date. Use YYYY-MM-DD.")
         try:
-            result = repository.create_transaction(context, payload)
-        except MissingTableError:
-            return create_response(500, False, error="Cashflow payment tables are not configured.")
-        if already_paid + amount >= gross:
-            table = "cashflow_invoices" if invoice_id else "cashflow_bills"
-            client.table(table).update({"status": "paid"}).eq("company_id", context.company_id).eq("id", resource_id).execute()
+            idempotency_key = str(UUID(str(data.get("idempotency_key"))))
+        except (TypeError, ValueError, AttributeError):
+            return create_response(400, False, error="A valid idempotency_key is required.")
+        try:
+            result = client.rpc("create_cashflow_payment", {
+                "p_company_id": context.company_id,
+                "p_actor_id": context.user_id,
+                "p_document_type": resource_type,
+                "p_document_id": resource_id,
+                "p_amount": amount,
+                "p_payment_mode": payment_mode,
+                "p_reference_no": data.get("reference_no") or "",
+                "p_transaction_date": transaction_date or datetime.now().strftime("%Y-%m-%d"),
+                "p_idempotency_key": idempotency_key,
+            }).execute()
+        except Exception as exc:
+            return _rpc_failure(exc)
+        payment_result = _rpc_data(result)
+        if not isinstance(payment_result, dict) or not payment_result.get("transaction"):
+            return create_response(500, False, error="The payment service returned an invalid response.")
         audit.record(
             client,
             context,
             action="cashflow.payments.create",
             resource_type=resource_type,
             resource_id=resource_id,
-            details={"amount": amount, "transaction_id": (result.data or [{}])[0].get("id")},
+            details={
+                "amount": amount,
+                "transaction_id": payment_result["transaction"].get("id"),
+                "replayed": payment_result.get("replayed", False),
+            },
         )
-        return create_response(201, True, data={"transaction": (result.data or [None])[0]})
+        return create_response(200 if payment_result.get("replayed") else 201, True, data=payment_result)
+
+    if req.method == "POST" and action in {"update", "cancel"}:
+        data = _body(req)
+        if not isinstance(data, dict):
+            return create_response(400, False, error="Request body must be valid JSON.")
+        transaction_id = str(data.get("transaction_id") or "").strip()
+        reason = str(data.get("reason") or "").strip()
+        if not transaction_id or len(reason) < 3:
+            return create_response(400, False, error="transaction_id and a correction reason of at least 3 characters are required.")
+        try:
+            transaction_result = (
+                client.table("cashflow_transactions")
+                .select("id,company_id,invoice_id,bill_id,created_by")
+                .eq("company_id", context.company_id)
+                .eq("id", transaction_id)
+                .limit(1)
+                .execute()
+            )
+        except Exception as exc:
+            return _rpc_failure(exc)
+        transactions = transaction_result.data or []
+        if not transactions:
+            return create_response(404, False, error="Payment not found.")
+        transaction = transactions[0]
+        if bool(transaction.get("invoice_id")) == bool(transaction.get("bill_id")):
+            return create_response(409, False, error="This payment is not linked to an invoice or bill.")
+        resource_type = "invoice" if transaction.get("invoice_id") else "bill"
+        resource_id = transaction.get("invoice_id") or transaction.get("bill_id")
+        try:
+            parent = repository.get_parent(context, resource_type, resource_id)
+        except MissingTableError:
+            return create_response(500, False, error="Cashflow payment tables are not configured.")
+        parent_rows = parent.data or []
+        if not parent_rows:
+            return create_response(404, False, error="Payment parent resource not found.")
+        if not identity_can_access_record(auth.get("identity") or {}, parent_rows[0].get("created_by")):
+            return create_response(403, False, error="Only the document creator or workspace finance admins can correct this payment.")
+
+        try:
+            if action == "cancel":
+                result = client.rpc("cancel_cashflow_payment", {
+                    "p_company_id": context.company_id,
+                    "p_actor_id": context.user_id,
+                    "p_transaction_id": transaction_id,
+                    "p_reason": reason,
+                }).execute()
+            else:
+                amount = _amount(data.get("amount"))
+                payment_mode = str(data.get("payment_mode") or "").strip().lower()
+                if amount is None or payment_mode not in PAYMENT_MODES:
+                    return create_response(400, False, error="A positive amount and supported payment mode are required.")
+                result = client.rpc("update_cashflow_payment", {
+                    "p_company_id": context.company_id,
+                    "p_actor_id": context.user_id,
+                    "p_transaction_id": transaction_id,
+                    "p_amount": amount,
+                    "p_payment_mode": payment_mode,
+                    "p_reference_no": data.get("reference_no") or "",
+                    "p_reason": reason,
+                }).execute()
+        except Exception as exc:
+            return _rpc_failure(exc)
+
+        payment_result = _rpc_data(result)
+        if not isinstance(payment_result, dict) or not payment_result.get("transaction"):
+            return create_response(500, False, error="The payment service returned an invalid response.")
+        audit.record(
+            client,
+            context,
+            action=f"cashflow.payments.{action}",
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details={"transaction_id": transaction_id, "reason": reason},
+        )
+        return create_response(200, True, data=payment_result)
 
     return create_response(
         404,

@@ -40,7 +40,14 @@ interface ExpenseRecord {
   admin_comment: string | null;
   created_at: string;
   updated_at: string;
+  line_items?: ExpenseLineItem[];
   claimant_name?: string | null;
+}
+
+interface ExpenseLineItem {
+  amount: number;
+  category: string;
+  description: string;
 }
 
 function fmt(v: unknown): string {
@@ -51,6 +58,21 @@ function fmt(v: unknown): string {
 function fmtMoney(v: number | null | undefined, currency = "INR"): string {
   if (v === null || v === undefined) return "—";
   return `${currency} ${Number(v).toFixed(2)}`;
+}
+
+function getExpenseLineItems(expense: ExpenseRecord): ExpenseLineItem[] {
+  return expense.line_items?.length
+    ? expense.line_items
+    : [{ amount: expense.amount, category: expense.category, description: expense.description }];
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 /**
@@ -104,6 +126,23 @@ export function downloadExpenseAsXlsx(
   // Merge title row
   ws1["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }];
   XLSX.utils.book_append_sheet(wb, ws1, "Claim Form");
+
+  const itemRows: (string | number)[][] = [
+    ["EXPENSE BREAKDOWN"],
+    [""],
+    ["#", "Category", "Description", "Amount (INR)"],
+    ...getExpenseLineItems(expense).map((item, index) => [
+      index + 1,
+      item.category,
+      item.description,
+      Number(item.amount).toFixed(2),
+    ]),
+    ["", "", "Total", Number(expense.amount).toFixed(2)],
+  ];
+  const itemSheet = XLSX.utils.aoa_to_sheet(itemRows);
+  itemSheet["!cols"] = [{ wch: 6 }, { wch: 30 }, { wch: 50 }, { wch: 18 }];
+  itemSheet["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 3 } }];
+  XLSX.utils.book_append_sheet(wb, itemSheet, "Expense Items");
 
   // --- Sheet 2: GST Summary ---
   const gstRows: (string | number)[][] = [
@@ -192,6 +231,10 @@ export function downloadExpenseAsPdf(
     .gst-table th, .gst-table td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; font-size: 13px; }
     .gst-table th { background: #f1f5f9; font-weight: 600; }
     .gst-table .total-row { font-weight: 700; background: #f8fafc; }
+    .items-table { width: 100%; border-collapse: collapse; }
+    .items-table th, .items-table td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; font-size: 13px; }
+    .items-table th { background: #f1f5f9; font-weight: 600; }
+    .items-table .amount { text-align: right; white-space: nowrap; }
     .status-badge { display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 600; background: #e0e7ff; color: #3730a3; }
     .history-item { padding: 8px 0; border-left: 3px solid #e2e8f0; padding-left: 12px; margin-bottom: 6px; }
     .history-item p { font-size: 13px; }
@@ -204,6 +247,17 @@ export function downloadExpenseAsPdf(
   <div class="header">
     <h1>OFSTRIDE — Expense Reimbursement Claim</h1>
     <p>Claim ID: ${expense.id} &nbsp;|&nbsp; Generated: ${new Date().toLocaleString("en-IN")}</p>
+  </div>
+
+  <div class="section">
+    <div class="section-title">Expense Breakdown</div>
+    <table class="items-table">
+      <tr><th>#</th><th>Category</th><th>Description</th><th class="amount">Amount</th></tr>
+      ${getExpenseLineItems(expense)
+        .map((item, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(item.category)}</td><td>${escapeHtml(item.description)}</td><td class="amount">${fmtMoney(item.amount, expense.currency)}</td></tr>`)
+        .join("")}
+      <tr class="total-row"><td colspan="3">Total Claim Amount</td><td class="amount">${fmtMoney(expense.amount, expense.currency)}</td></tr>
+    </table>
   </div>
 
   <div class="section">

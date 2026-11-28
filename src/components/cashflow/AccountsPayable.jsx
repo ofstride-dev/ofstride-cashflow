@@ -10,6 +10,7 @@ import { cashflowFetch, parseCashflowResponse } from '../../services/cashflowApi
 import { exportRowsAsCsv } from '../../services/csvExport';
 import { useCashflowAuth } from '../../context/CashflowAuthContext';
 import CollectAmountModal from './CollectAmountModal';
+import PaymentCorrectionModal from './PaymentCorrectionModal';
 import { parseInvoiceSpreadsheet } from '../../services/invoiceDocumentParser';
 import DuplicateDocumentModal from './DuplicateDocumentModal';
 import AdminMutationModal from './AdminMutationModal';
@@ -87,6 +88,7 @@ export default function AccountsPayable() {
   const [ocrStatus, setOcrStatus] = useState({ type: '', message: '' });
   const [ocrDebugDetail, setOcrDebugDetail] = useState('');
   const [payBill, setPayBill] = useState(null);
+  const [paymentCorrection, setPaymentCorrection] = useState(null);
   const [duplicateCandidate, setDuplicateCandidate] = useState(null);
   const [adminTarget, setAdminTarget] = useState(null);
   const [editingId, setEditingId] = useState('');
@@ -299,20 +301,34 @@ export default function AccountsPayable() {
     }));
   };
 
-  const handleRecordPayment = async (bill, amount, paymentMode, referenceNo) => {
-    const gross = Number(bill.amount || 0);
-    const balance = Number(bill.balance_due ?? gross);
-    if (balance <= 0) return false;
+  const handleRecordPayment = async (bill, amount, paymentMode, referenceNo, idempotencyKey) => {
     try {
-      const res = await cashflowFetch('/cashflow/payments/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bill_id: bill.id, amount, payment_mode: paymentMode, reference_no: referenceNo }) });
+      const res = await cashflowFetch('/cashflow/payments/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bill_id: bill.id, amount, payment_mode: paymentMode, reference_no: referenceNo, idempotency_key: idempotencyKey }) });
       const parsed = await parseCashflowResponse(res);
       if (parsed.ok) {
         await fetchInvoices(() => activeIdentityKeyRef.current === authIdentityKey);
-        return true;
+        return;
       }
-      console.error('AP payment failed:', parsed.error);
-      return false;
-    } catch (error) { console.error('AP payment failed:', error); return false; }
+      throw new Error(parsed.error || `Server error ${parsed.status}`);
+    } catch (error) {
+      console.error('AP payment failed:', error);
+      throw error;
+    }
+  };
+
+  const handleCorrectPayment = async ({ action, transactionId, amount, paymentMode, referenceNo, reason }) => {
+    const response = await cashflowFetch(`/cashflow/payments/${action}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transaction_id: transactionId,
+        ...(action === 'update' ? { amount, payment_mode: paymentMode, reference_no: referenceNo } : {}),
+        reason,
+      }),
+    });
+    const parsed = await parseCashflowResponse(response);
+    if (!parsed.ok) throw new Error(parsed.error || `Could not ${action} payment.`);
+    await fetchInvoices(() => activeIdentityKeyRef.current === authIdentityKey);
   };
 
   const handleSaveInvoice=async(e, forceSave = false)=>{
@@ -445,7 +461,7 @@ export default function AccountsPayable() {
     const paidAmount = Number(bill.paid_amount || 0);
     const balanceDue = Math.max(gross - paidAmount, 0);
     if (paidAmount > 0 && balanceDue > 0) {
-      const paymentRows = (bill.payment_history || []).map((payment, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(payment.transaction_date || '')}</td><td>₹${Number(payment.amount || 0).toFixed(2)}</td><td>${escapeHtml(paymentModeLabel(payment.payment_mode))}</td><td>${escapeHtml(payment.reference_no || '')}</td></tr>`).join('');
+      const paymentRows = (bill.payment_history || []).filter((payment) => !payment.voided_at).map((payment, index) => `<tr><td>${index + 1}</td><td>${escapeHtml(payment.transaction_date || '')}</td><td>₹${Number(payment.amount || 0).toFixed(2)}</td><td>${escapeHtml(paymentModeLabel(payment.payment_mode))}</td><td>${escapeHtml(payment.reference_no || '')}</td></tr>`).join('');
       const receiptHtml = `<!doctype html><html><head><title>Payment Receipt ${escapeHtml(bill.bill_number)}</title><style>body{font-family:Arial,sans-serif;color:#172033;padding:28px}.receipt{max-width:760px;margin:auto;border:1px solid #172033;padding:28px}h1{margin:0 0 8px}.muted{color:#64748b}.meta{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:24px 0}table{width:100%;border-collapse:collapse;margin-top:24px}th,td{border:1px solid #172033;padding:9px;text-align:left}th{background:#eef2f7}.totals{margin:24px 0 0 auto;width:300px}.total{font-weight:bold;font-size:16px}</style></head><body><div class="receipt"><h1>PAYMENT RECEIPT</h1><p class="muted">Partial payment received against vendor bill</p><div class="meta"><div><b>Bill No:</b> ${escapeHtml(bill.bill_number)}</div><div><b>Bill Date:</b> ${escapeHtml(bill.bill_date)}</div><div><b>Vendor:</b> ${escapeHtml(bill.cashflow_entities?.name || bill.party_details?.vendor_name)}</div><div><b>GSTIN:</b> ${escapeHtml(bill.cashflow_entities?.gstin || bill.party_details?.vendor_gstin)}</div></div><table><thead><tr><th>No.</th><th>Date</th><th>Amount</th><th>Mode</th><th>Reference</th></tr></thead><tbody>${paymentRows}</tbody></table><div class="totals"><div>Total bill amount: ₹${gross.toFixed(2)}</div><div>Amount paid to date: ₹${paidAmount.toFixed(2)}</div><div class="total">Balance due: ₹${balanceDue.toFixed(2)}</div></div></div><script>window.print()</script></body></html>`;
       const receiptWindow = window.open('', '_blank', 'width=1000,height=800');
       if (!receiptWindow) return;
@@ -644,7 +660,44 @@ export default function AccountsPayable() {
                       <td className="font-bold text-amber-700 tabular-nums"><span className="block">₹{Number(inv.balance_due ?? gross).toLocaleString('en-IN')}</span><span className="block text-xs font-normal text-muted">Paid ₹{Number(inv.paid_amount || 0).toLocaleString('en-IN')}</span></td>
                     <td>
                         <span className={`badge-ui ${inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'badge-ui-success' : inv.aging_category === 'Overdue' ? 'badge-ui-danger' : inv.aging_category === 'Due Soon' ? 'badge-ui-warning' : 'badge-ui-success'}`}>{inv.status_label || (inv.status === 'paid' || Number(inv.balance_due ?? gross) <= 0 ? 'Paid' : (inv.aging_label || inv.status))}</span>
-                        {inv.payment_history?.length > 0 && <details className="mt-1 text-xs text-muted"><summary className="cursor-pointer">Payment history</summary><div className="mt-1 space-y-1">{inv.payment_history.map((payment) => <div key={payment.id || `${payment.transaction_date}-${payment.amount}`}>{payment.transaction_date || '—'} · ₹{Number(payment.amount || 0).toLocaleString('en-IN')} · {paymentModeLabel(payment.payment_mode)}{payment.reference_no ? ` · ${payment.reference_no}` : ''}</div>)}</div></details>}
+                        {inv.payment_history?.length > 0 && (
+                          <details className="mt-1 text-xs text-muted">
+                            <summary className="cursor-pointer">Payment history</summary>
+                            <div className="mt-2 space-y-2">
+                              {inv.payment_history.map((payment) => {
+                                const canCorrect = !payment.voided_at
+                                  && (isAdmin || inv.created_by === session?.user?.id)
+                                  && payment.payment_mode !== 'tally'
+                                  && !payment.tally_remote_id
+                                  && !payment.tally_voucher_number;
+                                return (
+                                  <div key={payment.id} className={`rounded-lg border p-2 ${payment.voided_at ? 'border-slate-200 bg-slate-50' : 'border-slate-200'}`}>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span>
+                                        {payment.transaction_date || '—'} · ₹{Number(payment.amount || 0).toLocaleString('en-IN')} · {paymentModeLabel(payment.payment_mode)}
+                                        {payment.reference_no ? ` · ${payment.reference_no}` : ''}
+                                        {payment.voided_at ? ' · Cancelled' : ''}
+                                      </span>
+                                      {canCorrect && (
+                                        <span className="flex gap-2">
+                                          <button type="button" onClick={() => setPaymentCorrection({ ...payment, action: 'update' })} className="font-semibold text-secondary hover:underline">Edit</button>
+                                          <button type="button" onClick={() => setPaymentCorrection({ ...payment, action: 'cancel' })} className="font-semibold text-red-700 hover:underline">Cancel</button>
+                                        </span>
+                                      )}
+                                    </div>
+                                    {payment.void_reason && <p className="mt-1 text-slate-600">Reason: {payment.void_reason}</p>}
+                                    {payment.change_history?.map((change) => (
+                                      <p key={change.created_at} className="mt-1 text-slate-600">
+                                        {change.action === 'updated' ? `Edited ₹${Number(change.before_data?.amount || 0).toFixed(2)} → ₹${Number(change.after_data?.amount || 0).toFixed(2)}` : 'Cancelled'}
+                                        {` · ${change.reason}`}
+                                      </p>
+                                    ))}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </details>
+                        )}
                     </td>
                     <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-12px_rgba(15,23,42,.35)]">
                       <button type="button" onClick={() => downloadBill(inv)} aria-label={`Download bill ${inv.bill_number || inv.id}`} title="Download bill" className="btn-ui btn-ui-sm btn-ui-info">
@@ -673,13 +726,19 @@ export default function AccountsPayable() {
         key={payBill?.id || 'ap-pay'}
         open={Boolean(payBill)}
         onClose={() => setPayBill(null)}
-        onConfirm={async (amount, paymentMode, referenceNo) => { if (await handleRecordPayment(payBill, amount, paymentMode, referenceNo)) setPayBill(null); }}
+        onConfirm={(amount, paymentMode, referenceNo, idempotencyKey) => handleRecordPayment(payBill, amount, paymentMode, referenceNo, idempotencyKey)}
         title="Pay Vendor"
         paymentAction="Pay"
         documentLabel="Bill"
         documentNumber={payBill?.bill_number}
         grossAmount={payBill ? Number(payBill.amount || 0) : 0}
         remainingBalance={payBill ? Number(payBill.balance_due ?? payBill.amount ?? 0) : 0}
+      />
+      <PaymentCorrectionModal
+        key={paymentCorrection ? `${paymentCorrection.id}:${paymentCorrection.action}` : 'ap-payment-correction'}
+        payment={paymentCorrection}
+        onClose={() => setPaymentCorrection(null)}
+        onConfirm={handleCorrectPayment}
       />
       <DuplicateDocumentModal
         duplicate={duplicateCandidate}

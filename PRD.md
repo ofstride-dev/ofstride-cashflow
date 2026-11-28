@@ -209,14 +209,7 @@ Invoices are stored in `cashflow_invoices`, with customer relationships to `cash
 
 ### 3.5 Payments and transaction records
 
-The payments module uses `cashflow_transactions` and supports listing tenant transactions, resolving a parent bill or invoice, validating the payment amount/date, and creating a transaction. Validation currently prevents:
-
-- Payments against missing parent documents.
-- Payments against cancelled documents.
-- Payments larger than the parent document amount.
-- Invalid transaction dates.
-
-The shared repository attaches `company_id` and `created_by` server-side. Partial-payment allocation and cumulative settlement tracking are not fully represented in the current repository contract and are future scope.
+The payments module uses `cashflow_transactions` for tenant-scoped bill payments and invoice collections. Payment creation is serialized on the parent document and requires a client idempotency key, preventing duplicate submissions and over-collection under concurrent requests. Partial payments contribute to the outstanding balance. Manual payments can be corrected or cancelled by the document creator or workspace finance admins; each change requires a reason and is retained in `cashflow_payment_changes`. Tally-imported transactions are read-only and must be corrected in Tally.
 
 ### 3.6 Petty cash
 
@@ -327,7 +320,7 @@ The SQL and repository code evidence the following core structures:
 - `cashflow_bank_reconcile_runs` — reconciliation run metadata and aggregate summary.
 - `cashflow_bank_reconcile_rows` — persisted bank/platform comparison rows and raw data.
 - `cashflow_audit` — audit records for financial/security operations where enabled.
-- `expenses`, `expense_status_history`, and `expense_attachments` — adjacent employee-expense data.
+- `expenses`, `expense_status_history`, and `expense_attachments` — employee-expense claims, review history, and receipts. Daily claims can store categorized `line_items` with the claim amount maintained as their total.
 
 ### 4.3 Normalized bank transaction shape
 
